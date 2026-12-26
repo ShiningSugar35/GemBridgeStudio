@@ -444,6 +444,17 @@ def attach_ui(
     t_mgr.instance_id_provider = lambda: hub.instance_id
     initial_port = runtime_cfg.listen_port
 
+    if antigravity_home is None:
+        plugin_target = (
+            Path(runtime_cfg.plugin_dir) if runtime_cfg.plugin_dir else gb_paths.plugin_dir()
+        )
+        legacy_link = Path.home() / ".gemini" / "config" / "plugins" / "gembridge"
+        if (plugin_target / "plugin.json").is_file() and legacy_link.exists():
+            with contextlib.suppress(Exception):
+                from gembridge.integrations.antigravity import ensure_plugin_junction
+
+                ensure_plugin_junction(legacy_link, plugin_target)
+
     # Hydrate persisted usage snapshots (login state is probed live, never trusted stale).
     for acct_cfg in runtime_cfg.accounts:
         slot = pool.slots.get(acct_cfg.account_id)

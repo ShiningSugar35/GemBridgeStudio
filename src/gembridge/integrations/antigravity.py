@@ -266,6 +266,15 @@ def ensure_plugin_junction(link: Path, target: Path) -> None:
             link.unlink()
         elif link.is_dir() and not any(link.iterdir()):
             link.rmdir()
+        elif (
+            link.is_dir()
+            and link.name == PLUGIN_NAME
+            and (target / "plugin.json").is_file()
+        ):
+            stale = link.with_name(link.name + ".old-migrated")
+            if stale.exists():
+                return
+            os.rename(link, stale)
         else:
             return
     if os.name == "nt":
