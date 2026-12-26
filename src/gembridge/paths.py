@@ -14,6 +14,9 @@ LOCATOR_FILENAME = "gembridge.paths.json"
 
 
 def project_root() -> Path:
+    """Install/executable root directory (works for both source and PyInstaller frozen builds)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[2]
 
 

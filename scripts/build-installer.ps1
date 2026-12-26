@@ -12,16 +12,23 @@ if (-not (Test-Path $iscc)) { $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.
 if (-not (Test-Path $iscc)) { throw '未找到 Inno Setup 6（ISCC.exe），请先安装 Inno Setup 6。' }
 
 $dist = Join-Path $root 'dist'
-$stage = Join-Path $dist 'stage'
-New-Item -ItemType Directory -Path $stage -Force | Out-Null
+$stage = Join-Path $dist ("stage-" + $version)
+$frozenOut = Join-Path $dist ("frozen-" + $version)
+$workDir = Join-Path $root ("build\pyinstaller-" + $version)
 
-foreach ($name in @('src', '.venv')) {
-  $src = Join-Path $root $name
-  $dst = Join-Path $stage $name
-  & robocopy $src $dst /E /NFL /NDL /NJH /NJS /NP | Out-Null
-  if ($LASTEXITCODE -ge 8) { throw "复制 $name 失败 ($LASTEXITCODE)" }
-}
-foreach ($file in @('GemBridge.exe', 'README.md', 'pyproject.toml')) {
+# Build self-contained frozen desktop app (PyInstaller onedir) so end users never need
+# to install Python, match a Python minor version, or run pip on their machine.
+# Fresh versioned dirs avoid destructive wipes of previous build caches.
+& (Join-Path $root '.venv\Scripts\python.exe') -m PyInstaller --noconfirm --distpath $frozenOut --workpath $workDir (Join-Path $root 'scripts\gembridge.spec') | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller 冻结打包失败 ($LASTEXITCODE)" }
+
+$frozenApp = Join-Path $frozenOut 'GemBridge'
+if (-not (Test-Path (Join-Path $frozenApp 'GemBridge.exe'))) { throw "未找到冻结产物 GemBridge.exe" }
+
+& robocopy $frozenApp $stage /E /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "复制冻结产物到 stage 失败 ($LASTEXITCODE)" }
+
+foreach ($file in @('README.md')) {
   Copy-Item (Join-Path $root $file) (Join-Path $stage $file) -Force
 }
 

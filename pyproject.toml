@@ -4,9 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gembridge"
-version = "0.3.1"
+version = "0.3.2"
 description = "GemBridge Studio: Zero-threshold bidirectional MCP & CDP bridge for Antigravity and Gemini Web/App"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
@@ -43,5 +43,5 @@ cache_dir = ".pytest_cache"
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py310"
 cache-dir = ".ruff_cache"

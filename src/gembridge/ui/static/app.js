@@ -931,7 +931,10 @@ function wireTitlebar() {
   });
   const bar = $("titlebar");
   bar.addEventListener("mousedown", (ev) => {
-    if (ev.button !== 0 || ev.target.closest("button, input, .win-controls, .update-btn")) return;
+    if (
+      ev.button !== 0 ||
+      ev.target.closest("button, input, .win-controls, .update-btn, .pywebview-drag-region")
+    ) return;
     try { apiObj.window_drag?.(); } catch (_) {}
   });
   bar.addEventListener("dblclick", (ev) => {

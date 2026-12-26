@@ -120,9 +120,17 @@ class DesktopJSBridge:
         if hwnd := self._hwnd():
             import ctypes
 
+            class _POINT(ctypes.Structure):
+                _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
             user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            pt = _POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            lparam = ((int(pt.y) & 0xFFFF) << 16) | (int(pt.x) & 0xFFFF)
             user32.ReleaseCapture()
-            user32.SendMessageW(hwnd, 0x00A1, 2, 0)  # WM_NCLBUTTONDOWN / HTCAPTION
+            # PostMessage (async) with real screen cursor lParam; SendMessage from the JS
+            # bridge worker thread blocks inside DefWindowProc's modal loop and never moves.
+            user32.PostMessageW(hwnd, 0x00A1, 2, lparam)  # WM_NCLBUTTONDOWN / HTCAPTION
 
     def window_begin_resize(self, edge: str, sx: int, sy: int, dpr: float = 1.0) -> None:
         hwnd = self._hwnd()
