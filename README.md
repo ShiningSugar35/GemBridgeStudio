@@ -100,7 +100,7 @@ PowerShell 快捷安装脚本：
 
 ## 仓库与发布
 
-- GitHub：<https://github.com/ShiningSugar35/GemsBridgeStudio>
+- GitHub：<https://github.com/ShiningSugar35/GemBridgeStudio>
 - 版本号位于 `src/gembridge/__init__.py` 与 `pyproject.toml`；发布时构建 `dist/GemBridgeStudio-Setup-<版本>.exe`，将安装包与 `.sha256` 文件上传到对应的 GitHub Release。
 
 ## 开发与测试

@@ -524,7 +524,7 @@ async def test_updater_detects_newer_github_release(tmp_path: Path, monkeypatch:
         def json(self) -> dict:
             return {
                 "tag_name": "v9.9.9",
-                "html_url": "https://github.com/ShiningSugar35/GemsBridgeStudio/releases/tag/v9.9.9",
+                "html_url": "https://github.com/ShiningSugar35/GemBridgeStudio/releases/tag/v9.9.9",
                 "body": "notes",
                 "assets": [
                     {

@@ -18,7 +18,7 @@ import httpx
 
 from gembridge import __version__
 
-UPDATE_REPO = "ShiningSugar35/GemsBridgeStudio"
+UPDATE_REPO = "ShiningSugar35/GemBridgeStudio"
 GITHUB_LATEST_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 
 

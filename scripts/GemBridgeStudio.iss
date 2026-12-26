@@ -2,7 +2,7 @@
 #define MyAppName "GemBridge Studio"
 #define MyAppVersion "0.2.0"
 #define MyAppExe "GemBridge.exe"
-#define MyRepo "https://github.com/ShiningSugar35/GemsBridgeStudio"
+#define MyRepo "https://github.com/ShiningSugar35/GemBridgeStudio"
 
 [Setup]
 AppId={{6F1B6E5A-2D3C-4B7E-9A11-7C5E1F0A9D42}
