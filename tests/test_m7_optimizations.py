@@ -512,3 +512,45 @@ def test_prune_placeholder_accounts_keeps_logged_in_email(tmp_path: Path) -> Non
     removed = prune_placeholder_accounts(pool, cfg, hub, store)
     assert removed == ["ghost"] and "ghost" not in pool.slots and "real" in pool.slots
     assert store.saved is True
+
+
+async def test_updater_detects_newer_github_release(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from gembridge.core import updater as updater_mod
+    from gembridge.core.updater import AppUpdater
+
+    class _Resp:
+        status_code = 200
+
+        def json(self) -> dict:
+            return {
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/ShiningSugar35/GemsBridgeStudio/releases/tag/v9.9.9",
+                "body": "notes",
+                "assets": [
+                    {
+                        "name": "GemBridgeStudio-Setup-9.9.9.exe",
+                        "browser_download_url": "https://example.invalid/setup.exe",
+                        "digest": "sha256:" + "a" * 64,
+                    }
+                ],
+            }
+
+    class _Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def get(self, *args, **kwargs) -> _Resp:
+            return _Resp()
+
+    monkeypatch.setattr(updater_mod.httpx, "AsyncClient", _Client)
+    ap = AppUpdater(tmp_path, install_dir=tmp_path, current_version="0.2.0")
+    status = await ap.check()
+    assert status.state == "available"
+    assert status.latest_version == "9.9.9"
+    assert status.asset_name == "GemBridgeStudio-Setup-9.9.9.exe"
