@@ -259,7 +259,7 @@ def ensure_plugin_junction(link: Path, target: Path) -> None:
         if link.exists() and link.resolve() == target.resolve():
             return
     link.parent.mkdir(parents=True, exist_ok=True)
-    if link.exists() or link.is_symlink():
+    if _is_junction(link) or link.exists() or link.is_symlink():
         if _is_junction(link):
             link.rmdir()
         elif link.is_symlink():

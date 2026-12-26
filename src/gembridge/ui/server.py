@@ -449,7 +449,10 @@ def attach_ui(
             Path(runtime_cfg.plugin_dir) if runtime_cfg.plugin_dir else gb_paths.plugin_dir()
         )
         legacy_link = Path.home() / ".gemini" / "config" / "plugins" / "gembridge"
-        if (plugin_target / "plugin.json").is_file() and legacy_link.exists():
+        legacy_present = legacy_link.exists() or bool(
+            getattr(legacy_link, "is_junction", lambda: False)()
+        )
+        if (plugin_target / "plugin.json").is_file() and legacy_present:
             with contextlib.suppress(Exception):
                 from gembridge.integrations.antigravity import ensure_plugin_junction
 
@@ -1192,18 +1195,27 @@ def attach_ui(
     def _ensure_plugin_junction(link: Path, target: Path) -> None:
         import subprocess
 
+        def _is_junction(path: Path) -> bool:
+            fn = getattr(path, "is_junction", None)
+            return bool(fn and fn())
+
         link.parent.mkdir(parents=True, exist_ok=True)
-        if link.exists() or link.is_symlink():
-            try:
+        if _is_junction(link):
+            with contextlib.suppress(OSError):
+                if link.exists() and link.resolve() == target.resolve():
+                    return
+            # Junction may be broken (target moved/deleted): still remove the link itself first.
+            link.rmdir()
+        elif link.is_symlink():
+            with contextlib.suppress(OSError):
                 if link.resolve() == target.resolve():
                     return
-            except OSError:
-                pass
-            if getattr(link, "is_junction", lambda: False)():
-                link.rmdir()
-            elif link.is_symlink():
-                link.unlink()
-            elif link.is_dir() and not any(link.iterdir()):
+            link.unlink()
+        elif link.exists():
+            with contextlib.suppress(OSError):
+                if link.resolve() == target.resolve():
+                    return
+            if link.is_dir() and not any(link.iterdir()):
                 link.rmdir()
             else:
                 raise RuntimeError(
@@ -1265,24 +1277,70 @@ def attach_ui(
         new_dir = Path(body.path).expanduser().resolve()
         if new_dir == old_dir:
             return {"ok": True, "path": str(new_dir), "migrated": False}
-        if new_dir.exists() and any(new_dir.iterdir()):
-            raise HTTPException(status_code=400, detail="目标目录非空，请选择空目录作为插件目录。")
-        new_dir.parent.mkdir(parents=True, exist_ok=True)
+        if old_dir in new_dir.parents:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不能选择当前插件目录的子目录：{new_dir}",
+            )
         migrated = False
-        if old_dir.is_dir():
-            if new_dir.exists():
-                new_dir.rmdir()
-            shutil.move(str(old_dir), str(new_dir))
-            migrated = True
+        if new_dir in old_dir.parents:
+            # User picked the parent folder (e.g. ...\antigravity for ...\antigravity\gembridge):
+            # lift the plugin files one level up so the chosen folder becomes the plugin root.
+            if new_dir != old_dir.parent:
+                raise HTTPException(
+                    status_code=400,
+                    detail="只支持选择当前插件目录的上一级目录，或其它空目录。",
+                )
+            entries = list(old_dir.iterdir())
+            conflicts = [entry.name for entry in entries if (new_dir / entry.name).exists()]
+            if conflicts:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"目标目录已有同名项目，无法合并：{', '.join(conflicts)}",
+                )
+            moved_pairs: list[tuple[Path, Path]] = []
+            try:
+                for entry in entries:
+                    dst = new_dir / entry.name
+                    shutil.move(str(entry), str(dst))
+                    moved_pairs.append((dst, entry))
+                old_dir.rmdir()
+            except Exception as exc:
+                for dst, src in reversed(moved_pairs):
+                    with contextlib.suppress(OSError):
+                        shutil.move(str(dst), str(src))
+                raise HTTPException(status_code=400, detail=f"迁移插件目录失败：{exc}") from exc
+            migrated = bool(moved_pairs)
         else:
-            new_dir.mkdir(parents=True, exist_ok=True)
+            if new_dir.exists():
+                if not new_dir.is_dir() or any(new_dir.iterdir()):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="目标目录非空，请选择空目录（或当前插件的上一级目录）。",
+                    )
+                new_dir.rmdir()  # empty placeholder; shutil.move recreates it with plugin files
+            new_dir.parent.mkdir(parents=True, exist_ok=True)
+            if old_dir.is_dir():
+                try:
+                    shutil.move(str(old_dir), str(new_dir))
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"迁移插件目录失败：{exc}") from exc
+                migrated = True
+            else:
+                new_dir.mkdir(parents=True, exist_ok=True)
         runtime_cfg.plugin_dir = str(new_dir)
         os.environ["GEMBRIDGE_PLUGIN_DIR"] = str(new_dir)
         _save_cfg()
         if antigravity_home is None:
-            _ensure_plugin_junction(
-                Path.home() / ".gemini" / "config" / "plugins" / "gembridge", new_dir
-            )
+            try:
+                _ensure_plugin_junction(
+                    Path.home() / ".gemini" / "config" / "plugins" / "gembridge", new_dir
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"插件已迁移到 {new_dir}，但更新 Antigravity 目录联接失败：{exc}",
+                ) from exc
         return {"ok": True, "path": str(new_dir), "migrated": migrated}
 
     @router.post("/api/doctor/fix/{fix_id}")

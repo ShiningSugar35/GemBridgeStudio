@@ -198,6 +198,7 @@ def test_p0_3_persistent_keys_and_install_agent_injection(
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("GEMBRIDGE_DATA_DIR", str(state_dir))
+    monkeypatch.delenv("GEMBRIDGE_PLUGIN_DIR", raising=False)
     monkeypatch.setattr(Path, "home", lambda: fake_home)
 
     # First bootstrap generates and persists stable hub_key

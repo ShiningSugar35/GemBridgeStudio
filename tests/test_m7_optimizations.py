@@ -21,7 +21,7 @@ from gembridge.browser.usage import (
     usage_used_percent,
 )
 from gembridge.browser.usage_ops import availability_status, plan_balanced_fanout
-from gembridge.core import AccountSlotConfig, TaskCapsule, WorkspaceRoot
+from gembridge.core import AccountSlotConfig, AppConfig, TaskCapsule, WorkspaceRoot
 from gembridge.gateway import CapabilityAuth, GemBridgeHub, create_app
 from gembridge.gateway.tools import TaskRuntimeStore, ToolDispatcher
 from gembridge.tunnels import get_tunnel_wizard_guides
@@ -554,3 +554,72 @@ async def test_updater_detects_newer_github_release(tmp_path: Path, monkeypatch:
     assert status.state == "available"
     assert status.latest_version == "9.9.9"
     assert status.asset_name == "GemBridgeStudio-Setup-9.9.9.exe"
+
+
+async def test_plugin_path_change_lifts_to_parent_and_rejects_bad_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GEMBRIDGE_PLUGIN_DIR", "")
+    monkeypatch.setenv("GEMBRIDGE_BROWSER_DIR", "")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    be = LocalBackend([WorkspaceRoot(root_id="main", path=str(ws), is_primary=True)])
+    hub = GemBridgeHub({"local": be}, state_dir=tmp_path / "state")
+    parent = tmp_path / "antigravity"
+    old_dir = parent / "gembridge"
+    old_dir.mkdir(parents=True)
+    (old_dir / "plugin.json").write_text('{"name":"gembridge"}', encoding="utf-8")
+    (old_dir / "rules").mkdir()
+    (old_dir / "rules" / "AGENTS.md").write_text("rules", encoding="utf-8")
+    cfg_store = ConfigStore(tmp_path / "state")
+    cfg_store.save(AppConfig(plugin_dir=str(old_dir)))
+    app = build_full_app(
+        hub,
+        config_store=cfg_store,
+        antigravity_home=tmp_path / "ag",
+        enable_scheduler=False,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18765") as c:
+        moved = await c.post("/api/config/paths/plugin", json={"path": str(parent)})
+        assert moved.status_code == 200 and moved.json()["migrated"] is True
+        assert (parent / "plugin.json").is_file()
+        assert (parent / "rules" / "AGENTS.md").is_file()
+        assert not old_dir.exists()
+        assert cfg_store.load().plugin_dir == str(parent.resolve())
+
+        sub = await c.post("/api/config/paths/plugin", json={"path": str(parent / "nested")})
+        assert sub.status_code == 400 and "子目录" in sub.json()["detail"]
+
+        other = tmp_path / "other"
+        other.mkdir()
+        (other / "taken.txt").write_text("x", encoding="utf-8")
+        busy = await c.post("/api/config/paths/plugin", json={"path": str(other)})
+        assert busy.status_code == 400 and "非空" in busy.json()["detail"]
+    await be.close()
+
+
+def test_ensure_plugin_junction_replaces_broken_junction(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from gembridge.integrations.antigravity import ensure_plugin_junction
+
+    if sys.platform != "win32":
+        return
+    target = tmp_path / "new-plugin"
+    target.mkdir()
+    (target / "plugin.json").write_text("{}", encoding="utf-8")
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    link = tmp_path / "link"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(gone)], check=True)
+    gone.rmdir()
+    assert link.is_junction() and not link.exists()
+    try:
+        ensure_plugin_junction(link, target)
+        assert link.is_junction() and link.exists()
+        assert (link / "plugin.json").is_file()
+    finally:
+        if link.is_junction():
+            link.rmdir()
