@@ -193,26 +193,44 @@ class AppUpdater:
             raise
 
     def _launch_helper(self, installer: Path) -> None:
-        install_dir = str(self.install_dir)
         launch_exe = self.install_dir / "GemBridge.exe"
         pid = os.getpid()
         if os.name == "nt":
-            helper = installer.with_suffix(".update.cmd")
+            # UTF-8 with BOM .ps1 handles non-ASCII install paths (e.g. D:\软件\...) safely,
+            # unlike ASCII .cmd files which crash on Chinese characters.
+            helper = installer.with_suffix(".update.ps1")
+
+            def psq(value: Path) -> str:
+                return "'" + str(value).replace("'", "''") + "'"
+
             lines = [
-                "@echo off",
-                ":wait",
-                f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul',
-                "if not errorlevel 1 (timeout /t 1 /nobreak >nul & goto wait)",
-                f'start "" /wait "{installer}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="{install_dir}"',
+                f"$oldPid = {pid}",
+                "$deadline = (Get-Date).AddSeconds(60)",
+                "while ((Get-Process -Id $oldPid -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }",
+                "Start-Sleep -Milliseconds 800",
+                f"$installer = {psq(installer)}",
+                f"$installDir = {psq(self.install_dir)}",
+                f"$launchExe = {psq(launch_exe)}",
+                "$args = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS', ('/DIR=' + $installDir))",
+                "Start-Process -FilePath $installer -ArgumentList $args -Wait",
             ]
             if launch_exe.is_file():
-                lines.append(f'start "" "{launch_exe}"')
-            helper.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
+                lines.append("if (Test-Path -LiteralPath $launchExe) { Start-Process -FilePath $launchExe -WorkingDirectory $installDir }")
+            helper.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8-sig")
             flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
                 subprocess, "CREATE_NEW_PROCESS_GROUP", 0
             )
             subprocess.Popen(
-                ["cmd", "/c", str(helper)],
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    str(helper),
+                ],
                 creationflags=flags,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,

@@ -1,6 +1,6 @@
 ﻿; Inno Setup script for GemBridge Studio
 #define MyAppName "GemBridge Studio"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppExe "GemBridge.exe"
 #define MyRepo "https://github.com/ShiningSugar35/GemBridgeStudio"
 
@@ -28,7 +28,9 @@ UninstallDisplayIcon={app}\{#MyAppExe}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=no
+CloseApplications=yes
+RestartApplications=no
+UsePreviousAppDir=no
 AllowNoIcons=yes
 
 [Languages]
@@ -39,6 +41,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 
 [Files]
 Source: "..\dist\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "fix_venv_home.py"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 
 [Icons]
 Name: "{group}\GemBridge Studio"; Filename: "{app}\{#MyAppExe}"
@@ -68,6 +71,38 @@ begin
   RepoLink.Font.Style := [fsUnderline];
   RepoLink.OnClick := @OpenRepo;
 end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  VenvDir, ScriptPath: String;
+  ResultCode: Integer;
+  Ok: Boolean;
+begin
+  if CurStep <> ssPostInstall then
+    exit;
+
+  VenvDir := ExpandConstant('{app}\.venv');
+  ScriptPath := ExpandConstant('{tmp}\fix_venv_home.py');
+  if not DirExists(VenvDir) then
+    exit;
+
+  ResultCode := -1;
+  Ok := Exec('py.exe', '-3.12 "' + ScriptPath + '" "' + VenvDir + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  if not Ok then
+    Ok := Exec('py.exe', '-3 "' + ScriptPath + '" "' + VenvDir + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  if not Ok then
+    Ok := Exec('python.exe', '"' + ScriptPath + '" "' + VenvDir + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+
+  if not Ok then
+  begin
+    MsgBox('GemBridge Studio 文件已安装完成，但本机 Python 3.12 环境自检未通过。'#13#10 +
+           '请安装 Python 3.12 后双击目录中的 GemBridge.exe 启动。'#13#10#13#10 +
+           '安装目录：' + ExpandConstant('{app}'),
+           mbInformation, MB_OK);
+  end;
+end;
+
+
 
 
 
