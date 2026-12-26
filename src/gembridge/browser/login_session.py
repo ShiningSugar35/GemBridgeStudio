@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import socket
+import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -83,9 +86,15 @@ class AccountLoginManager:
                 start_url="https://gemini.google.com/app",
             ),
         ]
-        proc = self.pool.isolator.launch(
-            argv, visible=True, desktop_name=f"GemBridgeLogin_{sid}"
-        )
+        if sys.platform == "win32":
+            # Direct Popen of Chrome from a pythonw process exits immediately with code 1;
+            # ShellExecute (os.startfile) reproduces a normal user browser launch reliably.
+            os.startfile(env_info.binary.path, arguments=subprocess.list2cmdline(argv[1:]))
+            proc = None
+        else:
+            proc = self.pool.isolator.launch(
+                argv, visible=True, desktop_name=f"GemBridgeLogin_{sid}"
+            )
         self._tasks[sid] = asyncio.create_task(self._watch(state, proc), name=f"gb-login-{sid}")
         return state
 
@@ -102,6 +111,12 @@ class AccountLoginManager:
             return poll() is None
         return True
 
+    @staticmethod
+    def _cdp_reachable(port: int) -> bool:
+        with socket.socket() as sock:
+            sock.settimeout(0.5)
+            return sock.connect_ex(("127.0.0.1", port)) == 0
+
     async def _watch(self, state: LoginSession, proc: Any) -> None:
         client: CDPClient | None = None
         try:
@@ -111,7 +126,8 @@ class AccountLoginManager:
             state.status = "waiting"
             deadline = time.monotonic() + self.timeout_s
             while time.monotonic() < deadline:
-                if not self._proc_alive(proc) and not state.email:
+                alive = self._cdp_reachable(state.cdp_port) if proc is None else self._proc_alive(proc)
+                if not alive and not state.email:
                     state.status = "closed"
                     state.error = "浏览器已关闭，未完成登录"
                     return
@@ -140,5 +156,6 @@ class AccountLoginManager:
             if state.status != "completed" and client is not None:
                 with contextlib.suppress(Exception):
                     await client.graceful_close()
-            with contextlib.suppress(Exception):
-                self.pool.isolator.terminate(proc)
+            if proc is not None:
+                with contextlib.suppress(Exception):
+                    self.pool.isolator.terminate(proc)

@@ -290,7 +290,15 @@ class DesktopIsolator:
         """Launch browser either in hidden background desktop/Xvfb or visible window."""
         runtime_env = dict(env if env is not None else os.environ)
         if visible:
-            proc = self._popen_factory(argv, env=runtime_env)
+            kwargs: dict[str, Any] = {"env": runtime_env}
+            if os.name == "nt":
+                kwargs.update(
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+            proc = self._popen_factory(argv, **kwargs)
             return IsolatedProcess(
                 pid=getattr(proc, "pid", None),
                 mode="visible",

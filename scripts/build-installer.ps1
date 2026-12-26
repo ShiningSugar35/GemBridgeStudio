@@ -13,7 +13,6 @@ if (-not (Test-Path $iscc)) { throw '未找到 Inno Setup 6（ISCC.exe），请�
 
 $dist = Join-Path $root 'dist'
 $stage = Join-Path $dist 'stage'
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 foreach ($name in @('src', '.venv')) {
