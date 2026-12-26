@@ -1390,6 +1390,17 @@ def build_full_app(
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if sched is not None:
             await sched.start()
+        auto_tunnel_task: asyncio.Task[None] | None = None
+        tcfg = getattr(tunnel_manager, "config", None)
+        if tunnel_manager is not None and getattr(tcfg, "mode", "cloudflare_quick") in (
+            "cloudflare_named",
+            "ngrok",
+        ):
+            async def _auto_tunnel() -> None:
+                with contextlib.suppress(Exception):
+                    await tunnel_manager.start()
+
+            auto_tunnel_task = asyncio.create_task(_auto_tunnel(), name="gembridge-auto-tunnel")
 
         async def _probe_accounts_missing_email() -> None:
             from gembridge.browser.usage_ops import refresh_usage
@@ -1412,6 +1423,10 @@ def build_full_app(
         try:
             yield
         finally:
+            if auto_tunnel_task is not None and not auto_tunnel_task.done():
+                auto_tunnel_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await auto_tunnel_task
             if probe_task is not None and not probe_task.done():
                 probe_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
