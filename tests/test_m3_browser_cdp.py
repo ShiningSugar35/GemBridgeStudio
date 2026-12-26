@@ -39,6 +39,7 @@ def _make_mock_cdp(
 ) -> tuple[CDPClient, list[tuple[str, dict[str, Any] | None]]]:
     calls: list[tuple[str, dict[str, Any] | None]] = []
     tab_counter = 0
+    live_targets: dict[str, dict[str, Any]] = {}
 
     async def handler(method: str, params: dict[str, Any] | None) -> dict[str, Any]:
         nonlocal tab_counter
@@ -47,7 +48,15 @@ def _make_mock_cdp(
             return {"product": "Chrome/137.0.0.0"}
         if method == "Target.createTarget":
             tab_counter += 1
-            return {"targetId": f"tab-{tab_counter}"}
+            tid = f"tab-{tab_counter}"
+            url = str((params or {}).get("url") or "https://gemini.google.com/app")
+            live_targets[tid] = {"targetId": tid, "type": "page", "url": url}
+            return {"targetId": tid}
+        if method == "Target.getTargets":
+            return {"targetInfos": list(live_targets.values())}
+        if method == "Target.closeTarget":
+            live_targets.pop(str((params or {}).get("targetId") or ""), None)
+            return {}
         if method == "Runtime.evaluate":
             expr = str((params or {}).get("expression") or "")
             if "#profile_path" in expr:
@@ -116,7 +125,18 @@ async def test_browser_resolver_discovery_and_cdp_probe(tmp_path: Path) -> None:
     assert verified.browser_version == "Chrome/137.0.0.0"
 
 
-async def test_desktop_isolator_win_linux_and_visibility_switch() -> None:
+async def test_desktop_isolator_win_linux_and_visibility_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    taskkill_calls: list[list[str]] = []
+
+    def _fake_subprocess_run(argv: list[str], **kw: Any) -> SimpleNamespace:
+        taskkill_calls.append(list(argv))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("gembridge.browser.isolator.subprocess.run", _fake_subprocess_run)
     # Pointer-width safety checks
     bits = pointer_width_bits()
     assert bits in (32, 64)
@@ -193,6 +213,8 @@ async def test_desktop_isolator_win_linux_and_visibility_switch() -> None:
     vis = await win_iso.switch_visibility(hidden, ["chrome.exe"], to_visible=True, graceful_close=_flush)
     assert flushed == [True]
     assert vis.mode == "visible"
+    assert ["taskkill", "/T", "/F", "/PID", "777"] in taskkill_calls
+    assert win_iso.supports_background_isolation() is True
 
 
 async def test_shadow_dom_auto_allow_scoping() -> None:
@@ -290,6 +312,7 @@ async def test_multi_account_pool_tab_mux_hibernation_and_ralph_loop(tmp_path: P
         cdp_factory=cdp_factory,
         idle_hibernate_s=60.0,
         base_cdp_port=9400,
+        storage_root=tmp_path / "browser_storage",
     )
     pool.register_account(AccountSlotConfig(account_id="acct_a", profile_dir=str(tmp_path / "pa")))
     pool.register_account(AccountSlotConfig(account_id="acct_b", profile_dir=str(tmp_path / "pb")))

@@ -727,6 +727,7 @@ def attach_ui(
             }
         hub.auth.hub_key = generate_capability_key()
         _save_cfg()
+        _sync_plugin_mcp_config()
         return {"rotated": "hub", "hub_url": f"{_public_base()}/mcp/hub/{hub.auth.hub_key}"}
 
     @router.get("/api/environments")
@@ -786,8 +787,39 @@ def attach_ui(
             "default_backend_id": hub.default_backend_id,
         }
 
+    def _canon_local_path(raw: str) -> str:
+        p = Path(raw).expanduser()
+        try:
+            p = p.resolve()
+        except OSError:
+            p = Path(os.path.abspath(str(p)))
+        return os.path.normcase(str(p))
+
     @router.post("/api/environments")
     async def api_add_environment(body: BackendConfig) -> dict[str, Any]:
+        if body.kind == "local" and body.full_access:
+            for existing in runtime_cfg.backends:
+                if existing.kind == "local" and existing.full_access is True:
+                    return {
+                        "ok": True,
+                        "backend_id": existing.backend_id,
+                        "kind": "local",
+                        "reused": True,
+                    }
+        elif body.kind == "local" and body.roots:
+            wanted = {_canon_local_path(r.path) for r in body.roots if r.path}
+            first_wanted = _canon_local_path(body.roots[0].path)
+            for existing in runtime_cfg.backends:
+                if existing.kind != "local" or existing.full_access or not existing.roots:
+                    continue
+                existing_paths = {_canon_local_path(r.path) for r in existing.roots if r.path}
+                if first_wanted in existing_paths or (wanted and wanted == existing_paths):
+                    return {
+                        "ok": True,
+                        "backend_id": existing.backend_id,
+                        "kind": "local",
+                        "reused": True,
+                    }
         if not body.backend_id:
             raw = body.label or (
                 body.roots[0].path if body.roots else ""
@@ -880,6 +912,7 @@ def attach_ui(
         runtime_cfg.listen_port = body.port
         runtime_cfg.listen_port_locked = True
         _save_cfg()
+        _sync_plugin_mcp_config()
         return {
             "listen_port": body.port,
             "running_port": initial_port,
@@ -1192,6 +1225,18 @@ def attach_ui(
             return detect_antigravity_installations(home_dir=antigravity_home).plugin_dir
         return gb_paths.plugin_dir()
 
+    def _sync_plugin_mcp_config() -> None:
+        """Keep installed Antigravity plugin mcp_config.json aligned with port/hub_key."""
+        if antigravity_home is not None:
+            return
+        with contextlib.suppress(Exception):
+            if (_plugin_path() / "plugin.json").is_file():
+                install_antigravity_plugin(
+                    hub_url=f"http://{runtime_cfg.listen_host}:{runtime_cfg.listen_port}",
+                    hub_key=hub.auth.hub_key,
+                    plugin_dir=_plugin_path(),
+                )
+
     def _ensure_plugin_junction(link: Path, target: Path) -> None:
         import subprocess
 
@@ -1442,6 +1487,19 @@ def build_full_app(
     res = resolver or BrowserEnvironmentResolver()
     pool = worker_pool or MultiAccountWorkerPool(resolver=res, app_names=[hub.server_name])
     hub.dispatcher.availability_checker = lambda: availability_status(pool)
+    pool.running_task_provider = hub.task_store.running_tasks
+
+    def _record_dispatch_tool_activity(
+        account_id: str | None, project_id: str, task_completed: bool
+    ) -> None:
+        pool.record_tab_activity(
+            account_id,
+            project_id,
+            tool_calls_delta=0 if task_completed else 1,
+            task_completed=task_completed,
+        )
+
+    hub.dispatcher.on_tool_activity = _record_dispatch_tool_activity
     sched = scheduler or (BackgroundMissionScheduler(hub, pool) if enable_scheduler else None)
 
     @contextlib.asynccontextmanager

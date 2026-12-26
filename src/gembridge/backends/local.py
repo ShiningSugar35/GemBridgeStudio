@@ -306,7 +306,7 @@ class LocalBackend(ExecutionBackend):
         next_start: int | None = None
         for idx in range(s_line - 1, e_line):
             line_no = idx + 1
-            prefix = f"{line_no:>6}: " if show_line_numbers else ""
+            prefix = f"{line_no}|" if show_line_numbers else ""
             rendered = prefix + all_lines[idx]
             encoded = rendered.encode("utf-8")
             remaining = budget - used
@@ -620,8 +620,13 @@ class LocalBackend(ExecutionBackend):
             stdout_raw, stderr_raw = await proc.communicate()
 
         duration_ms = int((time.monotonic() - start) * 1000)
-        out_c = self.compactor.compact(stdout_raw.decode("utf-8", errors="replace"))
-        err_c = self.compactor.compact(stderr_raw.decode("utf-8", errors="replace"))
+        tail_bias = proc.returncode not in (0, None)
+        out_c = self.compactor.compact(
+            stdout_raw.decode("utf-8", errors="replace"), tail_bias=tail_bias
+        )
+        err_c = self.compactor.compact(
+            stderr_raw.decode("utf-8", errors="replace"), tail_bias=tail_bias
+        )
         return ExecResult(
             command=redact_secrets(command),
             cwd=str(work_dir),

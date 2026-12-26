@@ -46,6 +46,16 @@ async function chooseFolder() {
   return "";
 }
 
+function openExternal(url) {
+  if (!url || !url.startsWith("https://")) return;
+  const apiObj = bridge();
+  if (apiObj?.open_external) {
+    apiObj.open_external(url);
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
 async function pickFolder(inputId) {
   const chosen = await chooseFolder();
   if (chosen) $(inputId).value = chosen;
@@ -96,7 +106,13 @@ function renderOverview(data) {
   state.activeTasks = data.active_tasks || [];
   $("stat-p1").textContent = `${data.pipelines.host_to_gemini_active} 个任务`;
   const modeLabel = MODE_LABELS[data.tunnel.mode] || data.tunnel.mode;
-  $("stat-tunnel").textContent = data.tunnel.running ? `${modeLabel} · 在线` : `${modeLabel} · 未启动`;
+  const tunnelStrong = $("stat-tunnel");
+  tunnelStrong.textContent = data.tunnel.running ? `${modeLabel} · 在线` : `${modeLabel} · 未启动`;
+  const tunnelCard = tunnelStrong.closest(".stat-card");
+  if (tunnelCard) {
+    tunnelCard.classList.toggle("is-online", Boolean(data.tunnel.running));
+    tunnelCard.classList.toggle("is-offline", !data.tunnel.running);
+  }
   const usable = data.pipelines.accounts_usable ?? 0;
   $("stat-accounts").textContent = `当前可使用账号：${usable}个`;
   $("perm-select").value = data.permission_mode;
@@ -128,8 +144,40 @@ function buildEnvGroup(kind, registered, discovered) {
   </div>`;
 }
 
+let envFullBackendId = null;
+let lastSavedEnvSig = "";
+let lastLocalPath = "";
+let envSaving = false;
+let envSaveQueued = false;
+
+function setEnvStatus(text) {
+  const el = $("env-save-status");
+  if (el) el.textContent = text || "";
+}
+
 async function loadEnvironments() {
   const data = await api("/api/environments");
+  const fullItem = (data.registered || []).find((r) => r.full_access === true && r.category === "local");
+  envFullBackendId = fullItem ? fullItem.backend_id : null;
+  const fullChk = $("add-env-full");
+  const pathInput = $("add-env-path");
+  const pickDirBtn = $("btn-pick-env-dir");
+  if (fullChk && pathInput && pickDirBtn && $("add-env-kind").value === "local" && document.activeElement !== pathInput) {
+    if (envFullBackendId) {
+      if (!pathInput.disabled) lastLocalPath = pathInput.value;
+      fullChk.checked = true;
+      pathInput.disabled = true;
+      pickDirBtn.disabled = true;
+      pathInput.value = "允许完全访问";
+    } else {
+      fullChk.checked = false;
+      if (pathInput.disabled || pathInput.value === "允许完全访问") {
+        pathInput.value = lastLocalPath || "";
+      }
+      pathInput.disabled = false;
+      pickDirBtn.disabled = false;
+    }
+  }
   const registered = (data.registered || []).filter((r) => !r.is_default);
   const local = registered.filter((r) => r.category === "local");
   const remote = registered.filter((r) => r.category !== "local");
@@ -177,8 +225,11 @@ async function loadEnvironments() {
     btn.addEventListener("click", async () => {
       try {
         await api(`/api/environments/${encodeURIComponent(btn.dataset.rmEnv)}`, { method: "DELETE" });
+        if (btn.dataset.rmEnv === envFullBackendId) envFullBackendId = null;
+        lastSavedEnvSig = "";
         toast(`已移除 ${btn.dataset.rmEnv}`);
         loadEnvironments();
+        loadDoctor().catch(() => {});
       } catch (err) { toast(err.message); }
     });
   });
@@ -189,8 +240,24 @@ function renderTunnelGuide() {
   const host = $("tunnel-host");
   const token = $("tunnel-token");
   if (g) {
-    const steps = g.steps.map((s) => `<li>${escapeHtml(s)}</li>`).join("");
+    const links = Array.isArray(g.links) ? g.links : [];
+    const steps = g.steps.map((step) => {
+      let html = escapeHtml(step);
+      for (const link of links) {
+        const text = escapeHtml(link.text);
+        if (!text) continue;
+        const anchor = `<a href="#" class="guide-link" data-ext-url="${escapeHtml(link.url)}">${escapeHtml(link.text)}</a>`;
+        html = html.split(text).join(anchor);
+      }
+      return `<li>${html}</li>`;
+    }).join("");
     $("tunnel-guide").innerHTML = `<strong>${escapeHtml(g.title)}</strong><ol>${steps}</ol><p>${escapeHtml(g.note)}</p>`;
+    document.querySelectorAll("#tunnel-guide .guide-link").forEach((a) => {
+      a.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        openExternal(a.dataset.extUrl);
+      });
+    });
   }
   const cfg = state.tunnelCfg || {};
   if (state.tunnelMode === "cloudflare_quick") {
@@ -200,12 +267,12 @@ function renderTunnelGuide() {
     host.hidden = false;
     token.hidden = false;
     host.placeholder = "固定域名（如 mcp.example.com）";
-    token.placeholder = "Token（留空保留已保存值）";
+    token.placeholder = "Token";
   } else {
     host.hidden = false;
     token.hidden = false;
-    host.placeholder = "静态域名（如 xxx.ngrok.app）";
-    token.placeholder = "Authtoken（留空保留已保存值）";
+    host.placeholder = "静态域名（如 xxx.ngrok-free.app）";
+    token.placeholder = "authtoken";
   }
   if (state.tunnelMode === "cloudflare_named" && cfg.hostname) host.value = cfg.hostname;
   else if (state.tunnelMode === "ngrok" && cfg.ngrok_domain) host.value = cfg.ngrok_domain;
@@ -475,6 +542,79 @@ async function restartAndFollow() {
   toast("重启超时，请重新打开 GemBridge.exe");
 }
 
+async function autoSaveEnv({ silentEmpty = true } = {}) {
+  const kind = $("add-env-kind").value;
+  const fullChk = $("add-env-full");
+  const pathInput = $("add-env-path");
+  if (kind === "local" && fullChk.checked) {
+    const body = { kind: "local", label: "整台电脑", full_access: true, roots: [] };
+    const sig = JSON.stringify(body);
+    if (envSaving || (sig === lastSavedEnvSig && envFullBackendId)) return;
+    envSaving = true;
+    setEnvStatus("正在自动保存…");
+    try {
+      const res = await api("/api/environments", { method: "POST", body: JSON.stringify(body) });
+      envFullBackendId = res.backend_id || envFullBackendId;
+      lastSavedEnvSig = sig;
+      setEnvStatus("已自动保存并启用：整台电脑");
+      await loadEnvironments().catch(() => {});
+      loadDoctor().catch(() => {});
+    } catch (err) {
+      lastSavedEnvSig = "";
+      setEnvStatus(`自动保存失败：${err.message}`);
+    } finally {
+      envSaving = false;
+    }
+    return;
+  }
+
+  const path = pathInput.value.trim();
+  const host = $("add-env-host").value.trim();
+  const user = $("add-env-user").value.trim();
+  const port = Number($("add-env-port").value || 22);
+  if (kind === "local" && !path) {
+    if (!silentEmpty) setEnvStatus("请选择或填写目录路径");
+    return;
+  }
+  if (kind === "ssh" && (!path || !host)) {
+    if (!silentEmpty) setEnvStatus("请同时填写目录路径和 SSH 主机");
+    return;
+  }
+  const body = {
+    kind,
+    label: path.split(/[\\/]/).filter(Boolean).pop() || kind,
+    roots: [{ root_id: "main", path }],
+  };
+  if (kind === "ssh") {
+    body.ssh = { host, port, username: user };
+  }
+  const sig = JSON.stringify(body);
+  if (sig === lastSavedEnvSig) return;
+  if (envSaving) {
+    envSaveQueued = true;
+    return;
+  }
+  envSaving = true;
+  setEnvStatus("正在自动保存…");
+  try {
+    await api("/api/environments", { method: "POST", body: JSON.stringify(body) });
+    lastSavedEnvSig = sig;
+    if (kind === "local") lastLocalPath = path;
+    setEnvStatus("已自动保存并启用");
+    await loadEnvironments().catch(() => {});
+    loadDoctor().catch(() => {});
+  } catch (err) {
+    lastSavedEnvSig = "";
+    setEnvStatus(`自动保存失败：${err.message}`);
+  } finally {
+    envSaving = false;
+    if (envSaveQueued) {
+      envSaveQueued = false;
+      setTimeout(() => { autoSaveEnv({ silentEmpty: true }).catch(() => {}); }, 0);
+    }
+  }
+}
+
 function wireEvents() {
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => {
@@ -488,20 +628,86 @@ function wireEvents() {
   const kindSel = $("add-env-kind");
   const fullChk = $("add-env-full");
   const pathInput = $("add-env-path");
+  const pickDirBtn = $("btn-pick-env-dir");
   kindSel.addEventListener("change", () => {
     const isSSH = kindSel.value === "ssh";
     $("add-env-host").hidden = !isSSH;
     $("add-env-user").hidden = !isSSH;
     $("add-env-port").hidden = !isSSH;
-    $("btn-pick-env-dir").hidden = isSSH;
+    pickDirBtn.hidden = isSSH;
     document.querySelector(".check-wrap").hidden = isSSH;
-    if (isSSH && fullChk.checked) { fullChk.checked = false; pathInput.disabled = false; pathInput.value = ""; }
+    if (isSSH) {
+      if (!pathInput.disabled && pathInput.value && pathInput.value !== "允许完全访问") {
+        lastLocalPath = pathInput.value;
+      }
+      fullChk.checked = false;
+      pathInput.disabled = false;
+      pickDirBtn.disabled = false;
+      if (pathInput.value === "允许完全访问") pathInput.value = "";
+    } else {
+      const hasFull = Boolean(envFullBackendId);
+      fullChk.checked = hasFull;
+      pathInput.disabled = hasFull;
+      pickDirBtn.disabled = hasFull;
+      pathInput.value = hasFull
+        ? "允许完全访问"
+        : (lastLocalPath || (pathInput.value === "允许完全访问" ? "" : pathInput.value));
+      lastSavedEnvSig = "";
+    }
+    autoSaveEnv({ silentEmpty: true });
   });
-  fullChk.addEventListener("change", () => {
-    if (fullChk.checked) { pathInput.value = "允许完全访问"; pathInput.disabled = true; }
-    else { pathInput.disabled = false; pathInput.value = ""; }
+  fullChk.addEventListener("change", async () => {
+    if (fullChk.checked) {
+      if (!pathInput.disabled) lastLocalPath = pathInput.value;
+      pathInput.value = "允许完全访问";
+      pathInput.disabled = true;
+      pickDirBtn.disabled = true;
+      lastSavedEnvSig = "";
+      await autoSaveEnv({ silentEmpty: false });
+    } else {
+      pathInput.disabled = false;
+      pickDirBtn.disabled = false;
+      pathInput.value = lastLocalPath || "";
+      lastSavedEnvSig = "";
+      const fullId = envFullBackendId;
+      if (fullId) {
+        setEnvStatus("正在自动保存…");
+        try {
+          await api(`/api/environments/${encodeURIComponent(fullId)}`, { method: "DELETE" });
+        } catch (err) {
+          fullChk.checked = true;
+          pathInput.disabled = true;
+          pickDirBtn.disabled = true;
+          pathInput.value = "允许完全访问";
+          setEnvStatus(`取消失败：${err.message}`);
+          return;
+        }
+      }
+      envFullBackendId = null;
+      setEnvStatus("已取消完全访问");
+      loadEnvironments().catch(() => {});
+      loadDoctor().catch(() => {});
+    }
   });
-  $("btn-pick-env-dir").addEventListener("click", () => pickFolder("add-env-path"));
+  pickDirBtn.addEventListener("click", async () => {
+    if (fullChk.checked || pathInput.disabled) return;
+    const chosen = await chooseFolder();
+    if (chosen) {
+      pathInput.value = chosen;
+      lastLocalPath = chosen;
+      await autoSaveEnv({ silentEmpty: false });
+    }
+  });
+  for (const inputId of ["add-env-path", "add-env-host", "add-env-user", "add-env-port"]) {
+    const inp = $(inputId);
+    inp.addEventListener("blur", () => { autoSaveEnv({ silentEmpty: true }); });
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        autoSaveEnv({ silentEmpty: true });
+      }
+    });
+  }
   $("btn-pick-export-dir").addEventListener("click", () => pickFolder("export-dir"));
 
   $("btn-test-env").addEventListener("click", async () => {
@@ -518,29 +724,6 @@ function wireEvents() {
         }),
       });
       toast(res.detail);
-    } catch (err) { toast(err.message); }
-  });
-
-  $("btn-add-env").addEventListener("click", async () => {
-    const kind = kindSel.value;
-    let body;
-    if (kind === "local" && fullChk.checked) {
-      body = { kind, label: "整台电脑", full_access: true, roots: [] };
-    } else {
-      const path = pathInput.value.trim();
-      if (!path) return toast("请选择或填写目录路径");
-      body = { kind, label: path.split(/[\\/]/).filter(Boolean).pop() || kind, roots: [{ root_id: "main", path }] };
-      if (kind === "ssh") {
-        const host = $("add-env-host").value.trim();
-        if (!host) return toast("请填写 SSH 主机地址");
-        body.ssh = { host, port: Number($("add-env-port").value || 22), username: $("add-env-user").value.trim() };
-      }
-    }
-    try {
-      await api("/api/environments", { method: "POST", body: JSON.stringify(body) });
-      toast("已启用");
-      loadEnvironments();
-      loadDoctor();
     } catch (err) { toast(err.message); }
   });
 

@@ -1,6 +1,6 @@
 ﻿; Inno Setup script for GemBridge Studio
 #define MyAppName "GemBridge Studio"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppExe "GemBridge.exe"
 #define MyRepo "https://github.com/ShiningSugar35/GemBridgeStudio"
 
@@ -68,6 +68,7 @@ begin
   RepoLink.Font.Style := [fsUnderline];
   RepoLink.OnClick := @OpenRepo;
 end;
+
 
 
 

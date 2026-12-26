@@ -72,7 +72,8 @@ class AccountLoginManager:
             raise RuntimeError("未找到可用浏览器（Chrome / Edge / Chromium / Brave）。")
         sid = uuid.uuid4().hex[:10]
         port = _allocate_login_port(max(9420, self.pool.base_cdp_port + 100))
-        profile_dir = self.pool.resolver.select_storage_root() / "profiles" / f"login-{sid}"
+        base_root = getattr(self.pool, "storage_root", None) or self.pool.resolver.select_storage_root()
+        profile_dir = Path(base_root) / "profiles" / f"login-{sid}"
         state = LoginSession(
             session_id=sid, status="starting", profile_dir=str(profile_dir), cdp_port=port
         )
@@ -159,3 +160,18 @@ class AccountLoginManager:
             if proc is not None:
                 with contextlib.suppress(Exception):
                     self.pool.isolator.terminate(proc)
+            with contextlib.suppress(Exception):
+                from gembridge.browser.account_cleanup import cleanup_stale_login_profiles
+
+                active = {
+                    Path(s.profile_dir)
+                    for s in self.sessions.values()
+                    if s.session_id != state.session_id
+                    and s.status in ("starting", "waiting")
+                    and s.profile_dir
+                }
+                base_root = getattr(self.pool, "storage_root", None) or self.pool.resolver.select_storage_root()
+                cleanup_stale_login_profiles(
+                    Path(base_root),
+                    active_dirs=active,
+                )

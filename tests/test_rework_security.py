@@ -12,6 +12,7 @@ import httpx
 
 from gembridge import cli
 from gembridge.backends import LocalBackend
+from gembridge.browser.pool import MultiAccountWorkerPool
 from gembridge.core import AppConfig, TunnelConfig, WorkspaceRoot
 from gembridge.gateway import CapabilityAuth, GemBridgeHub
 from gembridge.tunnels import (
@@ -48,6 +49,7 @@ def _make_app(tmp_path: Path, *, auto_approve: bool = False):
         config_store=store,
         antigravity_home=tmp_path / "ag",
         enable_scheduler=False,
+        worker_pool=MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage"),
     )
     return app, hub, be, store
 
@@ -139,7 +141,10 @@ async def test_standard_mcp_root_routes_and_discovery_header(tmp_path: Path) -> 
             init = await client.post(url, json=_rpc("initialize"), headers=hdrs)
             assert init.status_code == 200, url
             tools = await client.post(url, json=_rpc("tools/list"), headers=hdrs)
-            assert len(tools.json()["result"]["tools"]) == 18
+            # /mcp web alias hides dispatch_autonomous_mission; /mcp/hub still exposes all 18
+            pub_tools = tools.json()["result"]["tools"]
+            assert len(pub_tools) == 17
+            assert "dispatch_autonomous_mission" not in {t["name"] for t in pub_tools}
 
         # Wrong path key but valid Bearer still succeeds; wrong everything fails.
         ok = await client.post(
@@ -219,7 +224,7 @@ async def test_oauth_basic_auth_and_consent_gate(tmp_path: Path) -> None:
         mcp = await client.post(
             "/mcp", json=_rpc("tools/list"), headers={"Authorization": f"Bearer {access}", **PUBLIC_HEADERS}
         )
-        assert mcp.status_code == 200 and len(mcp.json()["result"]["tools"]) == 18
+        assert mcp.status_code == 200 and len(mcp.json()["result"]["tools"]) == 17
 
         # client_secret_post still works; public client WITHOUT PKCE and secret is refused
         nopkce_form = {**form, "code_challenge": "", "code_challenge_method": ""}

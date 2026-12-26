@@ -183,11 +183,14 @@ async def refresh_due_usage(
     *,
     interval_s: float = USAGE_REFRESH_INTERVAL_S,
     force: bool = False,
+    busy_accounts: set[str] | None = None,
 ) -> list[str]:
-    """Refresh usage only for accounts whose browser worker is currently running."""
+    """Refresh usage only for idle accounts whose browser worker is currently running."""
     now = time.monotonic()
     refreshed: list[str] = []
     for aid, slot in list(pool.slots.items()):
+        if busy_accounts and aid in busy_accounts:
+            continue
         if slot.cdp_client is None or slot.hibernated:
             continue
         if not force and (now - slot.last_usage_check) < interval_s:

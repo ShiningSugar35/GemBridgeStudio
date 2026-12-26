@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
 import threading
@@ -114,9 +115,14 @@ def _bootstrap_runtime(
     for acct in cfg.accounts:
         pool.register_account(acct)
         hub.auth.ensure_worker_key(acct.account_id)
-    from gembridge.browser.account_cleanup import prune_placeholder_accounts
+    from gembridge.browser.account_cleanup import (
+        cleanup_stale_login_profiles,
+        prune_placeholder_accounts,
+    )
 
     prune_placeholder_accounts(pool, cfg, hub, cfg_store)
+    with contextlib.suppress(Exception):
+        cleanup_stale_login_profiles(resolver.select_storage_root())
     tunnel_mgr = TunnelManager(
         f"http://{cfg.listen_host}:{cfg.listen_port}",
         config=cfg.tunnel,

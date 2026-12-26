@@ -173,6 +173,8 @@ class TaskCapsule(BaseModel):
     title: str = ""
     instructions: str
     context_files: list[str] = Field(default_factory=list)
+    acceptance_command: str | None = None
+    scope_paths: list[str] = Field(default_factory=list)
     model_mode: ModelSelectionMode = "auto"
     selected_model: str | None = None
     selected_thinking_tier: str | None = None
@@ -249,7 +251,7 @@ class AppConfig(BaseModel):
     permission_mode: PermissionMode = "full_auto"
     cas_max_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
     output_max_bytes: int = Field(default=6144, ge=1024, le=16384)
-    idle_hibernate_s: int = Field(default=900, ge=30)
+    idle_hibernate_s: int = Field(default=180, ge=30)
     browser_storage_dir: str | None = None
     plugin_dir: str | None = None
     tunnel: TunnelConfig = Field(default_factory=TunnelConfig)

@@ -368,6 +368,10 @@ class BrowserEnvironmentResolver:
                     "--disable-renderer-backgrounding",
                     "--disable-backgrounding-occluded-windows",
                     "--disable-features=CalculateNativeWinOcclusion",
+                    "--disable-notifications",
+                    "--no-service-autorun",
+                    "--disable-infobars",
+                    "--do-not-de-elevate",
                 ]
             )
         if start_url:

@@ -25,7 +25,7 @@ class BackgroundMissionScheduler:
         worker_pool: MultiAccountWorkerPool,
         *,
         supervisor: RalphLoopSupervisor | None = None,
-        supervise_interval_s: float = 5.0,
+        supervise_interval_s: float = 60.0,
         hibernate_interval_s: float = 30.0,
         stuck_timeout_s: float = 180.0,
     ) -> None:
@@ -45,6 +45,7 @@ class BackgroundMissionScheduler:
         self._last_supervise = 0.0
         self._last_hibernate = 0.0
         self._dispatched_tasks: set[str] = set()
+        self._task_dispatched_at: dict[str, float] = {}
 
         # Subscribe so newly enqueued tasks wake the scheduler immediately
         self.hub.task_store.set_enqueue_listener(self._on_task_enqueued)
@@ -147,6 +148,7 @@ class BackgroundMissionScheduler:
                 res = await self.worker_pool.dispatch_task(account_id, capsule)
                 status = "needs_human" if res.get("status") == "needs_human" else "running"
                 self._dispatched_tasks.add(capsule.task_id)
+                self._task_dispatched_at[capsule.task_id] = time.monotonic()
                 self.hub.task_store.mark_dispatched(
                     capsule.task_id,
                     account_id=account_id,
@@ -167,11 +169,13 @@ class BackgroundMissionScheduler:
                 )
         return results
 
-    async def supervise_missions(self) -> list[str]:
+    async def supervise_missions(self, *, skip_task_ids: set[str] | None = None) -> list[str]:
         """Advance Ralph-Loop supervision by one tick for every running mission."""
+        skip = skip_task_ids or set()
+        last_tool_lookup = getattr(self.hub.dispatcher, "last_tool_call_at", None)
         advanced: list[str] = []
         for mission in self.hub.task_store.list_missions():
-            if mission.status != "running":
+            if mission.status != "running" or mission.task_id in skip:
                 continue
             capsule = self.hub.task_store.get_task(mission.task_id)
             account_id = capsule.account_id if capsule else None
@@ -182,11 +186,16 @@ class BackgroundMissionScheduler:
                 continue
             tab = slot.tabs.get(mission.project_id)
             session_id = tab.session_id if tab is not None else None
+            last_tool_at = (
+                last_tool_lookup(mission.task_id) if callable(last_tool_lookup) else None
+            )
             try:
                 await self.supervisor.step_mission(
                     mission.mission_id,
                     slot.cdp_client,
                     session_id=session_id,
+                    last_tool_call_at=last_tool_at,
+                    dispatched_at=self._task_dispatched_at.get(mission.task_id),
                 )
                 advanced.append(mission.mission_id)
             except Exception as exc:  # noqa: BLE001 - keep loop alive across transient CDP errors
@@ -196,20 +205,24 @@ class BackgroundMissionScheduler:
     async def run_once(self, *, force_supervise: bool = False, force_hibernate: bool = False) -> dict[str, Any]:
         """Execute one scheduling cycle (dispatch -> supervise -> idle hibernate)."""
         now = time.monotonic()
+        busy_accounts = set(self.hub.task_store.running_task_counts().keys())
         from gembridge.browser.usage_ops import refresh_due_usage
 
-        # Refresh usage of already-running worker browsers every 5 minutes (lightweight, cached).
-        await refresh_due_usage(self.worker_pool)
+        # Never open the settings menu on an account currently executing a task.
+        await refresh_due_usage(self.worker_pool, busy_accounts=busy_accounts)
         dispatched = await self.dispatch_pending()
+        dispatched_ids = {
+            str(item["task_id"]) for item in dispatched if item.get("task_id")
+        }
 
         supervised: list[str] = []
         if force_supervise or (now - self._last_supervise) >= self.supervise_interval_s:
-            supervised = await self.supervise_missions()
+            supervised = await self.supervise_missions(skip_task_ids=dispatched_ids)
             self._last_supervise = now
 
         hibernated: list[str] = []
         if force_hibernate or (now - self._last_hibernate) >= self.hibernate_interval_s:
-            hibernated = await self.worker_pool.hibernate_idle()
+            hibernated = await self.worker_pool.hibernate_idle(busy_accounts=busy_accounts)
             self._last_hibernate = now
 
         return {

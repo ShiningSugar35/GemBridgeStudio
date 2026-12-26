@@ -110,7 +110,13 @@ class OutputCompactor:
         self.max_bytes = max(256, int(max_bytes))
         self.redact = redact
 
-    def compact(self, text: str, *, max_bytes: int | None = None) -> CompactedOutput:
+    def compact(
+        self,
+        text: str,
+        *,
+        max_bytes: int | None = None,
+        tail_bias: bool = False,
+    ) -> CompactedOutput:
         """Compact long output by preserving head and tail around an omission marker."""
         prepared = redact_secrets(text) if self.redact else text
         limit = max(256, int(max_bytes if max_bytes is not None else self.max_bytes))
@@ -130,7 +136,7 @@ class OutputCompactor:
         marker = "\n... [truncated {omitted} bytes] ...\n"
         reserve = len(marker.format(omitted=total).encode("utf-8"))
         budget = max(64, limit - reserve)
-        head_budget = int(budget * 0.65)
+        head_budget = int(budget * (0.35 if tail_bias else 0.65))
         tail_budget = budget - head_budget
 
         head_text, _ = _truncate_utf8(prepared, head_budget)

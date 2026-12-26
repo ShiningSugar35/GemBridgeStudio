@@ -159,6 +159,8 @@ class CASSnapshotStore:
             total -= meta["size"]
             index.pop(digest, None)
             evicted += 1
+        if evicted:
+            self.prune_manifests()
         return evicted
 
     def total_blob_bytes(self) -> int:
@@ -228,7 +230,50 @@ class CASSnapshotStore:
             entries=entries,
         )
         self._save_manifest(manifest)
+        self.prune_manifests()
         return manifest
+
+    def prune_manifests(self, max_manifests: int = 50) -> int:
+        """Drop manifests whose pre-state blobs were evicted, then cap count by oldest."""
+        if not self.manifests_dir.is_dir():
+            return 0
+        valid: list[tuple[str, Path]] = []
+        removed = 0
+        for path in sorted(self.manifests_dir.glob("*.json")):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                manifest = SnapshotManifest.model_validate(raw)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            broken = False
+            for entry in manifest.entries:
+                if entry.existed_before:
+                    digest = entry.sha256_before or ""
+                    if not _is_cas_hash(digest) or not (self.cas_dir / digest).is_file():
+                        broken = True
+                        break
+            if broken:
+                try:
+                    path.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+            else:
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                valid.append((f"{manifest.created_at or ''}|{mtime:.6f}", path))
+        limit = max(0, int(max_manifests))
+        if len(valid) > limit:
+            valid.sort(key=lambda item: item[0])
+            for _, old_path in valid[: len(valid) - limit]:
+                try:
+                    old_path.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    continue
+        return removed
 
     def record_post_state(
         self,

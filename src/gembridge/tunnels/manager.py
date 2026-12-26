@@ -606,29 +606,42 @@ def get_tunnel_wizard_guides() -> dict[TunnelMode, dict[str, Any]]:
         "cloudflare_quick": {
             "title": "Cloudflare Quick（免账号一键体验）",
             "steps": [
-                "点击“启动隧道”，系统会自动调用 cloudflared。",
+                "点击“启动”，系统会自动调用 cloudflared。",
                 "等待生成形如 https://xxx.trycloudflare.com 的安全链接。",
                 "复制生成的 MCP 地址填入 Gemini 网页端即可开始使用。",
             ],
             "note": "适合快速体验；软件重启后临时域名会变，需重新连接 MCP。",
+            "links": [],
         },
         "cloudflare_named": {
             "title": "Cloudflare 固定域名（推荐）",
             "steps": [
                 "在 Cloudflare Zero Trust 控制台创建 Tunnel 并绑定你的子域名。",
-                "直接将 Tunnel Token 粘贴到下方密码框（无需手动配环境变量），并填入域名。",
-                "点击启动：若本地网络屏蔽 UDP/QUIC，GemBridge 会自动切换为 HTTP/2。",
+                "将域名和Tunnel Token填入下方。",
+                "点击启动。",
             ],
-            "note": "域名固定，适合长期链接。",
+            "note": "域名固定，适合长期连接。",
+            "links": [
+                {
+                    "text": "Cloudflare Zero Trust 控制台创建 Tunnel",
+                    "url": "https://one.dash.cloudflare.com/?to=/:account/networks/tunnels",
+                }
+            ],
         },
         "ngrok": {
-            "title": "ngrok Static Domain（静态域名）",
+            "title": "ngrok 静态域名",
             "steps": [
-                "注册 ngrok 账号并在控制台免费领取 1 个静态域名。",
-                "直接粘贴 authtoken 到下方密码框（无需配环境变量），并填入静态域名。",
-                "点击启动：GemBridge 会自动剥离系统代理变量，避免 ERR_NGROK_9009。",
+                "注册 ngrok 账号并进入控制台，免费领取静态域名。",
+                "直接粘贴 authtoken 到下方，并填入静态域名。",
+                "点击启动。",
             ],
-            "note": "开箱稳定，适合企业或代理软件常驻环境；也兼容高级用户通过环境变量传入。",
+            "note": "免费用户并发端点上限3个，月出站流量上限1GB，HTTP请求20000，速率上限4000次/分钟。",
+            "links": [
+                {
+                    "text": "注册 ngrok 账号并进入控制台",
+                    "url": "https://dashboard.ngrok.com/domains",
+                }
+            ],
         },
     }
 

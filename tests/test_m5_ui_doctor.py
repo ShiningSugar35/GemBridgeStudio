@@ -60,7 +60,7 @@ async def test_console_api_doctor_snapshots_and_tunnel_switch(tmp_path: Path) ->
     hub = GemBridgeHub({"local": be}, auth=auth, state_dir=tmp_path / "state")
     cfg_store = ConfigStore(tmp_path / "state")
     cfg_store.save(AppConfig(app_name="GemBridge"))
-    pool = MultiAccountWorkerPool()
+    pool = MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage")
     t_mgr = TunnelManager("http://127.0.0.1:18765")
     fake_home = tmp_path / "ag_home"
 

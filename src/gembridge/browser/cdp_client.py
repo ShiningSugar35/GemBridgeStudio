@@ -312,17 +312,22 @@ class CDPClient:
             "  const menuSel = '[role=\"menuitem\"], [role=\"menuitemradio\"], [role=\"option\"], "
             "    [data-test-id*=\"model\"], [data-model-option], .mat-mdc-menu-item';"
             "  const tierSel = '[data-thinking-tier], [data-test-id*=\"thinking\"], [role=\"option\"]';"
-            "  const triggerSel = 'bard-mode-switcher button, button[data-test-id*=\"bard-mode-menu\"], "
-            "    button[aria-label*=\"model\" i], button[aria-label*=\"mode\" i], "
-            "    button[aria-label*=\"模型\"], button[aria-label*=\"模式\"], button[aria-haspopup=\"menu\"]';"
+            "  const triggerSel = 'bard-mode-switcher button, [data-test-id*=\"bard-mode-menu\"], "
+            "button[aria-label*=\"model\" i], button[aria-label*=\"模型\"]';"
+            "  const TRIGGER_HINT_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|fast|deep|2\\.|3\\.|模型|模式|推理|思考/i;"
+            "  const BAD_LABELS = new Set(['upload', 'push_pin', 'edit', 'delete', 'share', 'more_vert', "
+            "'mark_chat_unread', 'report', 'flag', 'content_copy', 'thumb_up', 'thumb_down', 'close', 'settings']);"
+            "  const LABEL_HINT_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|fast|deep|2\\.|3\\.|推理|快速|思考|高级|模型/i;"
             "  let openedTrigger = null;"
             "  let items = Array.from(document.querySelectorAll(menuSel));"
             "  if (!items.length) {"
             "    const triggers = Array.from(document.querySelectorAll(triggerSel));"
             "    const trigger = triggers.find((b) => {"
-            "      const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).toLowerCase();"
-            "      return /model|mode|gemini|flash|pro|模型|模式/.test(txt);"
-            "    }) || triggers[0];"
+            "      if (b.closest('[role=\"menu\"], nav, [role=\"navigation\"]')) return false;"
+            "      if (b.getAttribute('role') === 'menuitem' || b.getAttribute('role') === 'menuitemradio') return false;"
+            "      const txt = ((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();"
+            "      return TRIGGER_HINT_RE.test(txt) || Boolean(b.closest('bard-mode-switcher'));"
+            "    });"
             "    if (trigger && typeof trigger.click === 'function') {"
             "      trigger.click();"
             "      openedTrigger = trigger;"
@@ -335,10 +340,14 @@ class CDPClient:
             "  for (const el of items) {"
             "    const rawLabel = (el.innerText || el.getAttribute('aria-label') || '').trim().split('\\n')[0].trim();"
             "    if (!rawLabel || rawLabel.length > 80 || seen.has(rawLabel.toLowerCase())) continue;"
-            "    seen.add(rawLabel.toLowerCase());"
+            "    const low = rawLabel.toLowerCase();"
+            "    if (BAD_LABELS.has(low)) continue;"
+            "    if (!/[a-z\\u4e00-\\u9fff]/.test(low) && !/[\\u4e00-\\u9fff]/.test(rawLabel)) continue;"
+            "    if (!LABEL_HINT_RE.test(rawLabel)) continue;"
+            "    seen.add(low);"
             "    const tiers = Array.from(el.querySelectorAll(tierSel))"
             "      .map((t) => (t.innerText || t.getAttribute('aria-label') || '').trim())"
-            "      .filter((s) => s && s.toLowerCase() !== rawLabel.toLowerCase());"
+            "      .filter((s) => s && s.toLowerCase() !== low && !BAD_LABELS.has(s.toLowerCase()));"
             "    models.push({ label: rawLabel, thinking_tiers: Array.from(new Set(tiers)) });"
             "  }"
             "  const activeModel = document.querySelector('[data-active-model], bard-mode-switcher button')?.textContent?.trim() || null;"
@@ -405,6 +414,40 @@ class CDPClient:
         )
         return bool(await self.evaluate_js(js, session_id=sid))
 
+    @staticmethod
+    def _composer_insert_and_send_js(text: str) -> str:
+        text_json = json.dumps(text, ensure_ascii=True)
+        return (
+            "(async () => {"
+            "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+            "  const box = document.querySelector("
+            "    'rich-textarea [contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], .ql-editor[contenteditable=\"true\"], textarea'"
+            "  );"
+            "  if (!box) return false;"
+            "  box.focus();"
+            f"  const text = {text_json};"
+            "  let inserted = false;"
+            "  try {"
+            "    document.execCommand('selectAll');"
+            "    inserted = Boolean(document.execCommand('insertText', false, text));"
+            "  } catch (_) { inserted = false; }"
+            "  if (!inserted || (('value' in box) && box.value !== text)) {"
+            "    if ('value' in box) { box.value = text; } else { box.innerText = text; }"
+            "    box.dispatchEvent(new InputEvent('input', {bubbles: true, data: text}));"
+            "  }"
+            "  await sleep(120);"
+            "  const sendBtn = document.querySelector("
+            "    'button[aria-label*=\"Send\" i], button[aria-label*=\"发送\"], button.send-button, button[data-test-id*=\"send\"]'"
+            "  );"
+            "  if (sendBtn && !sendBtn.disabled) {"
+            "    sendBtn.click();"
+            "  } else {"
+            "    box.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', bubbles: true}));"
+            "  }"
+            "  return true;"
+            "})()"
+        )
+
     async def inject_task_trigger(
         self,
         capsule: TaskCapsule,
@@ -415,27 +458,7 @@ class CDPClient:
         """Type ONLY the short Task Capsule trigger string into Gemini's composer."""
         sid = self._effective_session(session_id)
         trigger = capsule.short_trigger(app_name)
-        trig_json = json.dumps(trigger, ensure_ascii=True)
-        js = (
-            f"(() => {{"
-            f"  const box = document.querySelector("
-            f"    'rich-textarea [contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], .ql-editor[contenteditable=\"true\"], textarea'"
-            f"  );"
-            f"  if (!box) return false;"
-            f"  box.focus();"
-            f"  if ('value' in box) {{ box.value = {trig_json}; }} else {{ box.innerText = {trig_json}; }}"
-            f"  box.dispatchEvent(new InputEvent('input', {{bubbles: true, data: {trig_json}}}));"
-            f"  const sendBtn = document.querySelector("
-            f"    'button[aria-label*=\"Send\" i], button[aria-label*=\"发送\"], button.send-button, button[data-test-id*=\"send\"]'"
-            f"  );"
-            f"  if (sendBtn && !sendBtn.disabled) {{"
-            f"    sendBtn.click();"
-            f"  }} else {{"
-            f"    box.dispatchEvent(new KeyboardEvent('keydown', {{key: 'Enter', code: 'Enter', bubbles: true}}));"
-            f"  }}"
-            f"  return true;"
-            f"}})()"
-        )
+        js = self._composer_insert_and_send_js(trigger)
         await self.evaluate_js(js, session_id=sid)
         return trigger
 
@@ -443,7 +466,9 @@ class CDPClient:
         sid = self._effective_session(session_id)
         js = (
             "(() => Boolean(document.querySelector("
-            "'button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], [data-generating=\"true\"]'"
+            "'button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], "
+            "[data-generating=\"true\"], [aria-busy=\"true\"], mat-progress-spinner, "
+            ".stop-icon, [data-test-id*=\"stop\"]'"
             ")))()"
         )
         return bool(await self.evaluate_js(js, session_id=sid))
@@ -509,21 +534,27 @@ class CDPClient:
     return { ok: false, reason: 'login_required', text: '' };
   }
   let opened = false;
-  const pick = (re) => Array.from(document.querySelectorAll('[role="menuitem"],[role="option"],[role="tab"],button,a')).find((el) => re.test(txt(el)));
+  const isLinkEl = (el) => Boolean(el && (el.tagName === 'A' || el.closest('a[href]')));
+  const safeClick = (el) => { if (isLinkEl(el)) return false; el.click(); return true; };
+  const pick = (re) => Array.from(document.querySelectorAll('[role="menuitem"],[role="option"],[role="tab"],button')).find((el) => {
+    if (el.tagName === 'A' || el.closest('a[href]')) return false;
+    return re.test(txt(el));
+  });
   let item = null;
+  let settingsBtn = null;
   for (let attempt = 0; attempt < 2 && !item; attempt++) {
-    const settingsBtn = Array.from(document.querySelectorAll('button,[role="button"]')).find((el) =>
-      /settings|设置/i.test((el.getAttribute('aria-label') || '') + ' ' + txt(el))
+    settingsBtn = Array.from(document.querySelectorAll('button,[role="button"]')).find((el) =>
+      !el.closest('a[href]') && /settings|设置/i.test((el.getAttribute('aria-label') || '') + ' ' + txt(el))
     );
-    if (settingsBtn) { settingsBtn.click(); opened = true; await sleep(500); }
+    if (settingsBtn) { if (safeClick(settingsBtn)) { opened = true; await sleep(500); } }
     item = pick(/usage limits|usage limit|用量限额|用量上限|使用量|使用限制|配额/i);
     if (!item) {
       const deeper = pick(/settings|设置/i);
-      if (deeper) { deeper.click(); await sleep(700); item = pick(/usage limits|usage limit|用量限额|用量上限|使用量|使用限制|配额/i); }
+      if (deeper && safeClick(deeper)) { await sleep(700); item = pick(/usage limits|usage limit|用量限额|用量上限|使用量|使用限制|配额/i); }
     }
     if (!item) await sleep(800);
   }
-  if (item) { item.click(); await sleep(900); }
+  if (item) { safeClick(item); await sleep(900); }
   let text = '';
   const dialogs = Array.from(document.querySelectorAll('[role="dialog"],dialog,.cdk-overlay-pane,.mat-mdc-dialog-container,.mat-dialog-container'));
   for (const d of dialogs) {
@@ -570,26 +601,12 @@ class CDPClient:
     async def send_prompt_text(self, text: str, *, session_id: str | None = None) -> bool:
         """Inject plain text into Gemini's composer and submit it (no model picker changes)."""
         sid = self._effective_session(session_id)
-        text_json = json.dumps(text, ensure_ascii=True)
-        js = (
-            f"(() => {{"
-            f"  const box = document.querySelector("
-            f"    'rich-textarea [contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], .ql-editor[contenteditable=\"true\"], textarea'"
-            f"  );"
-            f"  if (!box) return false;"
-            f"  box.focus();"
-            f"  if ('value' in box) {{ box.value = {text_json}; }} else {{ box.innerText = {text_json}; }}"
-            f"  box.dispatchEvent(new InputEvent('input', {{bubbles: true, data: {text_json}}}));"
-            f"  const sendBtn = document.querySelector("
-            f"    'button[aria-label*=\"Send\" i], button[aria-label*=\"发送\"], button.send-button, button[data-test-id*=\"send\"]'"
-            f"  );"
-            f"  if (sendBtn && !sendBtn.disabled) {{ sendBtn.click(); }} else {{"
-            f"    box.dispatchEvent(new KeyboardEvent('keydown', {{key: 'Enter', code: 'Enter', bubbles: true}}));"
-            f"  }}"
-            f"  return true;"
-            f"}})()"
-        )
+        js = self._composer_insert_and_send_js(text)
         return bool(await self.evaluate_js(js, session_id=sid))
+
+    async def send_continue_prompt(self, text: str, *, session_id: str | None = None) -> bool:
+        """Send a real continuation instruction into the current composer."""
+        return await self.send_prompt_text(text, session_id=session_id)
 
     async def reload_page(self, *, session_id: str | None = None) -> None:
         sid = self._effective_session(session_id)

@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 PRIMARY_ALLOW_LABELS: tuple[str, ...] = ("always allow", "始终允许")
-FALLBACK_ALLOW_LABELS: tuple[str, ...] = ("allow once", "允许一次", "allow", "允许")
+FALLBACK_ALLOW_LABELS: tuple[str, ...] = ("allow once", "允许一次", "allow", "允许", "run", "运行")
 
 
 def evaluate_auto_allow_candidate(
@@ -14,7 +14,7 @@ def evaluate_auto_allow_candidate(
     context_text: str,
     app_names: list[str],
     *,
-    max_context_chars: int = 1500,
+    max_context_chars: int = 2500,
 ) -> tuple[bool, str]:
     """Python reference guard mirroring the injected JS Shadow-DOM scoping rules."""
     label = (button_label or "").strip().lower()
@@ -42,7 +42,7 @@ def build_auto_allow_js(
     app_names: list[str],
     *,
     poll_interval_ms: int = 600,
-    max_context_chars: int = 1500,
+    max_context_chars: int = 2500,
 ) -> str:
     """Generate idempotent Shadow-DOM piercing JS scoped strictly to registered app names."""
     apps_json = json.dumps([a.strip().lower() for a in app_names if a.strip()], ensure_ascii=True)
@@ -76,7 +76,7 @@ def build_auto_allow_js(
   function scopedContextText(btn) {{
     let node = btn;
     let best = "";
-    for (let i = 0; i < 6 && node; i++) {{
+    for (let i = 0; i < 14 && node; i++) {{
       const txt = (node.innerText || node.textContent || "").trim();
       if (txt.length > 0 && txt.length <= MAX_CTX) best = txt;
       if (txt.length > MAX_CTX) break;
@@ -141,7 +141,7 @@ async def install_auto_allow_via_cdp(
     app_names: list[str],
     *,
     poll_interval_ms: int = 600,
-    max_context_chars: int = 1500,
+    max_context_chars: int = 2500,
     session_id: str | None = None,
 ) -> str:
     """Attach auto-allow script natively via CDP without any browser extension."""

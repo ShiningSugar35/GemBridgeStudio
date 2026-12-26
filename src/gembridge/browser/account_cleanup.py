@@ -7,8 +7,43 @@ import logging
 import shutil
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
+
+
+def cleanup_stale_login_profiles(
+    storage_root: Path,
+    *,
+    active_dirs: set[Path] = set(),  # noqa: B006 - never mutated; spec signature default
+    max_age_s: float = 3600.0,
+) -> list[str]:
+    """Remove expired temporary login-* browser profiles not currently in active use."""
+    profiles_root = Path(storage_root) / "profiles"
+    if not profiles_root.is_dir():
+        return []
+    active_resolved: set[Path] = set()
+    for d in active_dirs or set():
+        with contextlib.suppress(OSError):
+            active_resolved.add(Path(d).resolve())
+    removed: list[str] = []
+    now = time.time()
+    for child in profiles_root.iterdir():
+        if not child.is_dir() or not child.name.startswith("login-"):
+            continue
+        resolved = child.resolve()
+        if resolved in active_resolved or child in active_dirs:
+            continue
+        try:
+            mtime = child.stat().st_mtime
+        except OSError:
+            continue
+        if (now - mtime) < float(max_age_s):
+            continue
+        shutil.rmtree(str(child), ignore_errors=True)
+        if not child.exists():
+            removed.append(str(child))
+    return removed
 
 logger = logging.getLogger(__name__)
 

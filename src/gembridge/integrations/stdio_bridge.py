@@ -6,11 +6,24 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from typing import Any, TextIO
 
 import httpx
 
 from gembridge import __version__
+
+
+def _load_local_hub_fallback() -> tuple[str | None, str | None]:
+    """Read persisted local ConfigStore URL and hub_key as a self-healing fallback."""
+    try:
+        from gembridge.cli import _default_state_dir
+        from gembridge.ui import ConfigStore
+
+        cfg = ConfigStore(_default_state_dir()).load()
+        return f"http://{cfg.listen_host}:{cfg.listen_port}", cfg.hub_key or ""
+    except Exception:  # noqa: BLE001 - fallback must never crash stdio bridge startup
+        return None, None
 
 HOST_TOOLS: list[dict[str, Any]] = [
     {
@@ -30,6 +43,15 @@ HOST_TOOLS: list[dict[str, Any]] = [
                 "context_files": {"type": "array", "items": {"type": "string"}},
                 "task_weight": {"type": "string", "enum": ["fast", "deep"], "default": "deep"},
                 "max_turns": {"type": "integer", "minimum": 1, "maximum": 50, "default": 12},
+                "acceptance_command": {"type": "string"},
+                "scope_paths": {"type": "array", "items": {"type": "string"}},
+                "wait_timeout_s": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 300,
+                    "default": 0,
+                    "description": "If > 0, block locally with zero token cost up to wait_timeout_s seconds and return the receipt once completed.",
+                },
             },
             "required": ["instructions"],
         },
@@ -52,6 +74,7 @@ HOST_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "project_id": {"type": "string", "default": "default"},
                 "backend_id": {"type": "string"},
+                "wait_timeout_s": {"type": "number", "minimum": 0, "maximum": 300, "default": 0},
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
@@ -62,6 +85,8 @@ HOST_TOOLS: list[dict[str, Any]] = [
                             "instructions": {"type": "string"},
                             "context_files": {"type": "array", "items": {"type": "string"}},
                             "task_weight": {"type": "string", "enum": ["fast", "deep"]},
+                            "acceptance_command": {"type": "string"},
+                            "scope_paths": {"type": "array", "items": {"type": "string"}},
                         },
                         "required": ["instructions"],
                     },
@@ -124,6 +149,54 @@ HOST_TOOLS: list[dict[str, Any]] = [
             "openWorldHint": False,
         },
     },
+    {
+        "name": "cancel_worker_task",
+        "description": (
+            "Cancel a stuck or runaway delegated Gemini worker task immediately "
+            "without restarting the desktop app."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "reason": {"type": "string", "default": ""},
+            },
+            "required": ["task_id"],
+        },
+        "annotations": {
+            "title": "Cancel Worker Task",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "wait_for_workers",
+        "description": (
+            "Block locally with zero token cost until worker task state changes or timeout_s expires; "
+            "returns per-task status and <= 3 KB Ground-Truth receipt."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "string"},
+                },
+                "timeout_s": {"type": "number", "minimum": 1, "maximum": 300, "default": 120},
+            },
+            "required": ["task_ids"],
+        },
+        "annotations": {
+            "title": "Wait For Workers",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
 ]
 
 
@@ -138,8 +211,17 @@ class StdioHubBridge:
         timeout_s: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.hub_url = (hub_url or os.environ.get("GEMBRIDGE_HUB_URL") or "http://127.0.0.1:18765").rstrip("/")
-        self.hub_key = hub_key if hub_key is not None else os.environ.get("GEMBRIDGE_HUB_KEY", "")
+        env_url = os.environ.get("GEMBRIDGE_HUB_URL", "").strip()
+        env_key = os.environ.get("GEMBRIDGE_HUB_KEY", "")
+        fb_url: str | None = None
+        fb_key: str | None = None
+        if (not hub_url and not env_url) or (hub_key is None and not env_key):
+            fb_url, fb_key = _load_local_hub_fallback()
+        self.hub_url = (hub_url or env_url or fb_url or "http://127.0.0.1:18765").rstrip("/")
+        if hub_key is not None:
+            self.hub_key = hub_key
+        else:
+            self.hub_key = env_key or fb_key or ""
         self.timeout_s = timeout_s
         self._transport = transport
 
@@ -147,6 +229,19 @@ class StdioHubBridge:
         if self.hub_key:
             return f"/mcp/hub/{self.hub_key}"
         return "/mcp/hub"
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.hub_key}"} if self.hub_key else {}
+
+    def _apply_local_fallback(self) -> bool:
+        fb_url, fb_key = _load_local_hub_fallback()
+        if not fb_url and not fb_key:
+            return False
+        if fb_url:
+            self.hub_url = fb_url.rstrip("/")
+        if fb_key is not None:
+            self.hub_key = fb_key
+        return True
 
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -156,6 +251,30 @@ class StdioHubBridge:
             transport=self._transport,
         )
 
+    async def _with_local_heal(self, operation: Callable[[], Awaitable[Any]]) -> Any:
+        """Run local HTTP op; on ConnectError or HTTP 401 refresh URL/key from ConfigStore once."""
+        last_err: Exception | None = None
+        for attempt in range(2):
+            err: Exception | None = None
+            out: Any = None
+            try:
+                out = await operation()
+            except (httpx.ConnectError, httpx.HTTPStatusError) as exc:
+                err = exc
+            if err is not None:
+                last_err = err
+                is_401 = isinstance(err, httpx.HTTPStatusError) and err.response.status_code == 401
+                can_retry = attempt == 0 and self._transport is None and (
+                    isinstance(err, httpx.ConnectError) or is_401
+                )
+                if can_retry and self._apply_local_fallback():
+                    continue
+                raise err
+            return out
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError("Local hub request failed without response.")
+
     async def _call_hub_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         payload = {
             "jsonrpc": "2.0",
@@ -163,57 +282,150 @@ class StdioHubBridge:
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         }
-        headers = {"Authorization": f"Bearer {self.hub_key}"} if self.hub_key else {}
-        async with self._client() as client:
-            resp = await client.post(self._endpoint(), json=payload, headers=headers)
-            resp.raise_for_status()
+
+        async def _op() -> dict[str, Any]:
+            async with self._client() as client:
+                resp = await client.post(self._endpoint(), json=payload, headers=self._auth_headers())
+                resp.raise_for_status()
             data = resp.json()
-        if "error" in data:
-            raise RuntimeError(str(data["error"]))
-        result = data.get("result") or {}
-        if result.get("isError"):
+            if "error" in data:
+                raise RuntimeError(str(data["error"]))
+            result = data.get("result") or {}
+            if result.get("isError"):
+                content = result.get("content") or []
+                msg = content[0].get("text", "Hub tool error") if content else "Hub tool error"
+                raise RuntimeError(str(msg))
+            if isinstance(result.get("structuredContent"), dict):
+                return dict(result["structuredContent"])
             content = result.get("content") or []
-            msg = content[0].get("text", "Hub tool error") if content else "Hub tool error"
-            raise RuntimeError(str(msg))
-        if isinstance(result.get("structuredContent"), dict):
-            return dict(result["structuredContent"])
-        content = result.get("content") or []
-        if content and content[0].get("type") == "text":
-            try:
-                parsed = json.loads(content[0].get("text") or "")
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-        return dict(result)
+            if content and content[0].get("type") == "text":
+                try:
+                    parsed = json.loads(content[0].get("text") or "")
+                    if isinstance(parsed, dict):
+                        return parsed
+                except json.JSONDecodeError:
+                    pass
+            return dict(result)
+
+        return await self._with_local_heal(_op)
+
+    async def _wait_workers(self, task_ids: list[str], timeout_s: float) -> dict[str, Any]:
+        """POST /api/tasks/wait with HTTP timeout dynamically extended past timeout_s."""
+        ids = [str(x) for x in task_ids if str(x).strip()]
+        if not ids:
+            raise ValueError("task_ids must be non-empty.")
+        ts = min(300.0, max(0.0, float(timeout_s)))
+        http_timeout = max(float(self.timeout_s), ts + 15.0)
+
+        async def _op_wait() -> dict[str, Any]:
+            async with self._client() as client:
+                resp = await client.post(
+                    "/api/tasks/wait",
+                    json={"task_ids": ids, "timeout_s": ts},
+                    headers=self._auth_headers(),
+                    timeout=http_timeout,
+                )
+                resp.raise_for_status()
+                return dict(resp.json())
+
+        return await self._with_local_heal(_op_wait)
 
     async def handle_tool_call(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         args = dict(arguments or {})
         if name == "delegate_to_gemini":
-            return await self._call_hub_tool("dispatch_autonomous_mission", args)
+            sub_args = dict(args)
+            wait_timeout_s = float(sub_args.pop("wait_timeout_s", 0) or 0)
+            res = await self._call_hub_tool("dispatch_autonomous_mission", sub_args)
+            if (
+                wait_timeout_s > 0
+                and res.get("status") != "quota_exhausted"
+                and not res.get("fallback_to_host")
+            ):
+                tid_val = res.get("task_id") or res.get("mission_id")
+                if tid_val:
+                    wait_res = await self._wait_workers(
+                        [str(tid_val)], min(300.0, wait_timeout_s)
+                    )
+                    merged = dict(res)
+                    merged["wait"] = wait_res
+                    merged["all_done"] = wait_res["all_done"]
+                    merged["tasks"] = wait_res["tasks"]
+                    if wait_res["tasks"] and wait_res["tasks"][0].get("receipt") is not None:
+                        merged["receipt"] = wait_res["tasks"][0]["receipt"]
+                    return merged
+            return res
         if name == "delegate_parallel_workers":
             project_id = str(args.get("project_id") or "default")
             backend_id = args.get("backend_id")
+            wait_timeout_s = float(args.get("wait_timeout_s", 0) or 0)
             results = []
+            task_ids: list[str] = []
             for item in args.get("tasks") or []:
                 sub_args = dict(item)
                 sub_args.setdefault("project_id", project_id)
                 if backend_id and "backend_id" not in sub_args:
                     sub_args["backend_id"] = backend_id
-                results.append(await self._call_hub_tool("dispatch_autonomous_mission", sub_args))
-            return {"project_id": project_id, "dispatched": results, "count": len(results)}
+                one = await self._call_hub_tool("dispatch_autonomous_mission", sub_args)
+                results.append(one)
+                if (
+                    one.get("status") != "quota_exhausted"
+                    and not one.get("fallback_to_host")
+                    and one.get("task_id")
+                ):
+                    task_ids.append(str(one["task_id"]))
+            out: dict[str, Any] = {
+                "project_id": project_id,
+                "dispatched": results,
+                "count": len(results),
+            }
+            if wait_timeout_s > 0 and task_ids:
+                wait_res = await self._wait_workers(task_ids, min(300.0, wait_timeout_s))
+                out["wait"] = wait_res
+                out["all_done"] = wait_res["all_done"]
+                out["tasks"] = wait_res["tasks"]
+            return out
+        if name == "wait_for_workers":
+            raw_ids = args.get("task_ids")
+            if not isinstance(raw_ids, list) or not raw_ids:
+                raise ValueError("wait_for_workers requires non-empty task_ids.")
+            try:
+                timeout_s = float(args.get("timeout_s") or 120)
+            except (TypeError, ValueError):
+                timeout_s = 120.0
+            timeout_s = min(300.0, max(1.0, timeout_s))
+            return await self._wait_workers([str(x) for x in raw_ids], timeout_s)
         if name == "check_worker_status":
             return await self._call_hub_tool("get_task_status", {"task_id": str(args["task_id"])})
         if name == "list_worker_accounts":
-            async with self._client() as client:
-                hr = await client.get("/health")
-                hr.raise_for_status()
-                health = hr.json()
-                acct_resp = await client.get("/api/accounts")
-                accounts = acct_resp.json() if acct_resp.status_code == 200 else []
-            return {"health": health, "accounts": accounts}
+            async def _op_accounts() -> dict[str, Any]:
+                async with self._client() as client:
+                    hr = await client.get("/health", headers=self._auth_headers())
+                    hr.raise_for_status()
+                    health = hr.json()
+                    acct_resp = await client.get("/api/accounts", headers=self._auth_headers())
+                    accounts = acct_resp.json() if acct_resp.status_code == 200 else []
+                return {"health": health, "accounts": accounts}
+
+            return await self._with_local_heal(_op_accounts)
         if name == "rollback_worker_changes":
             return await self._call_hub_tool("rollback_changeset", args)
+        if name == "cancel_worker_task":
+            task_id = str(args.get("task_id") or "").strip()
+            if not task_id:
+                raise ValueError("cancel_worker_task requires 'task_id'.")
+            from urllib.parse import quote
+
+            async def _op_cancel() -> dict[str, Any]:
+                async with self._client() as client:
+                    resp = await client.post(
+                        f"/api/tasks/{quote(task_id, safe='')}/cancel",
+                        json={"reason": str(args.get("reason") or "")},
+                        headers=self._auth_headers(),
+                    )
+                    resp.raise_for_status()
+                    return dict(resp.json())
+
+            return await self._with_local_heal(_op_cancel)
         raise ValueError(f"Unknown stdio bridge tool: {name}")
 
     async def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:

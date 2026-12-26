@@ -58,16 +58,17 @@ async def test_read_file_strict_line_pagination_and_read_files(tmp_path: Path) -
             "read_file", {"path": "big.txt", "start_line": start, "max_bytes": 300, "show_line_numbers": True}
         )
         chunk = out["content"].splitlines()
-        assert out["actual_end_line"] == out["end_line"]
+        assert "actual_end_line" not in out
         assert out["start_line"] == start
         collected.extend(chunk)
         if out["truncated"]:
-            assert out["next_start_line"] == out["actual_end_line"] + 1
+            assert out["next_start_line"] == out["end_line"] + 1
             assert "Call read_file with start_line=" in out["continuation"]
             start = out["next_start_line"]
         else:
+            assert "next_start_line" not in out and "continuation" not in out
             start = None
-    plain = [ln.split(": ", 1)[1] if ": " in ln else ln for ln in collected]
+    plain = [ln.split("|", 1)[1] if "|" in ln else ln for ln in collected]
     assert plain == [ln.rstrip("\n") for ln in lines]
 
     multi = await disp.call_tool(
@@ -318,7 +319,7 @@ async def test_search_context_gitignore_and_exec_shell(tmp_path: Path) -> None:
     await be.close()
 
 
-def test_usage_parsing_exhaustion_and_balanced_selection() -> None:
+def test_usage_parsing_exhaustion_and_balanced_selection(tmp_path: Path) -> None:
     sample = (
         "Usage limits\nCurrent usage\n72% used\nResets in 3 hours\n"
         "Weekly limit\n35% used\nResets Monday"
@@ -334,7 +335,7 @@ def test_usage_parsing_exhaustion_and_balanced_selection() -> None:
     assert is_usage_exhausted("100% left") is False
     assert is_usage_exhausted("Limit reached for today") is True
 
-    pool = MultiAccountWorkerPool()
+    pool = MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage")
     slot_a = pool.register_account(AccountSlotConfig(account_id="a", label="A"))
     slot_b = pool.register_account(AccountSlotConfig(account_id="b", label="B"))
     assert availability_status(pool) == (True, "")
@@ -367,10 +368,18 @@ def test_ui_copy_and_tunnel_guides_updated() -> None:
     assert "复制免认证地址并连接" in html
     assert "当前可使用账号：${usable}个" in js
     assert "add-env-id" not in html and "acct-id" not in html
+    assert "btn-add-env" not in html
+    assert "http://" not in html and "https://" not in html
     guides = get_tunnel_wizard_guides()
-    assert guides["cloudflare_quick"]["steps"][0].startswith("点击“启动隧道”")
+    assert "点击“启动”" in guides["cloudflare_quick"]["steps"][0]
     assert "软件重启后临时域名会变，需重新连接 MCP" in guides["cloudflare_quick"]["note"]
-    assert guides["cloudflare_named"]["note"] == "域名固定，适合长期链接。"
+    named = guides["cloudflare_named"]
+    assert named["note"] == "域名固定，适合长期连接。"
+    assert any("one.dash.cloudflare.com" in link["url"] for link in named["links"])
+    ngrok = guides["ngrok"]
+    assert ngrok["title"] == "ngrok 静态域名"
+    assert "免费用户并发端点上限3个" in ngrok["note"]
+    assert any("dashboard.ngrok.com/domains" in link["url"] for link in ngrok["links"])
 
 
 async def test_auto_generated_ids_and_overview_usable_count(tmp_path: Path) -> None:
@@ -383,6 +392,7 @@ async def test_auto_generated_ids_and_overview_usable_count(tmp_path: Path) -> N
         config_store=ConfigStore(tmp_path / "state"),
         antigravity_home=tmp_path / "ag",
         enable_scheduler=False,
+        worker_pool=MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage"),
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18765") as c:
@@ -460,6 +470,7 @@ async def test_full_access_env_hidden_default_and_account_pause_roundtrip(tmp_pa
         config_store=ConfigStore(tmp_path / "state"),
         antigravity_home=tmp_path / "ag",
         enable_scheduler=False,
+        worker_pool=MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage"),
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18765") as c:
@@ -489,7 +500,7 @@ async def test_full_access_env_hidden_default_and_account_pause_roundtrip(tmp_pa
 def test_prune_placeholder_accounts_keeps_logged_in_email(tmp_path: Path) -> None:
     from gembridge.browser.account_cleanup import prune_placeholder_accounts
 
-    pool = MultiAccountWorkerPool()
+    pool = MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage")
     pool.register_account(AccountSlotConfig(account_id="ghost", label="ghost", profile_dir=str(tmp_path / "ghost")))
     pool.register_account(
         AccountSlotConfig(account_id="real", label="a@b.c", email="a@b.c", profile_dir=str(tmp_path / "real"))

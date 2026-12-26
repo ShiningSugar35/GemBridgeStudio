@@ -140,6 +140,7 @@ class GemBridgeHub:
         worker_slot: str | None = None,
         profile: str | None = None,
         protocol_header: str | None = None,
+        is_public_alias: bool = False,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Dispatch a single MCP JSON-RPC 2.0 request. Returns (response_or_none, session_id)."""
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
@@ -220,7 +221,9 @@ class GemBridgeHub:
             return _rpc_result(req_id, {}), None
 
         if method == "tools/list":
-            tools = list_tools_for_scope(scope, profile=profile)
+            tools = list_tools_for_scope(
+                scope, profile=profile, is_public_alias=is_public_alias
+            )
             return _rpc_result(req_id, {"tools": tools}), None
 
         if method == "tools/call":
@@ -237,7 +240,12 @@ class GemBridgeHub:
                     },
                 )
             # Enforce scope/profile visibility
-            visible_names = {t["name"] for t in list_tools_for_scope(scope, profile=profile)}
+            visible_names = {
+                t["name"]
+                for t in list_tools_for_scope(
+                    scope, profile=profile, is_public_alias=is_public_alias
+                )
+            }
             if tool_name not in visible_names:
                 return (
                     _rpc_error(
@@ -258,14 +266,14 @@ class GemBridgeHub:
                 if isinstance(output, dict) and output.get("kind") == "image" and output.get("image_base64"):
                     payload = dict(output)
                     image_b64 = str(payload.pop("image_base64"))
-                    text = json.dumps(payload, ensure_ascii=False)
+                    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                     content = [
                         {"type": "text", "text": text},
                         {"type": "image", "data": image_b64, "mimeType": str(payload.get("mime_type") or "image/png")},
                     ]
                     structured: dict[str, Any] | None = payload
                 else:
-                    text = json.dumps(output, ensure_ascii=False)
+                    text = json.dumps(output, ensure_ascii=False, separators=(",", ":"))
                     content = [{"type": "text", "text": text}]
                     structured = output if len(text.encode("utf-8")) <= STRUCTURED_CONTENT_MAX_BYTES else None
                 result: dict[str, Any] = {"content": content, "isError": False}
@@ -330,7 +338,9 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             **public,
             "workspaces": list(hub.backends.keys()),
             "pending_tasks": hub.task_store.pending_count(),
-            "active_missions": len(hub.task_store.list_missions()),
+            "active_missions": sum(
+                1 for m in hub.task_store.list_missions() if m.status in ("queued", "running")
+            ),
         }
 
     async def _dispatch_mcp(
@@ -339,6 +349,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
         scope: ToolScope,
         worker_slot: str | None = None,
         profile: str | None = None,
+        is_public_alias: bool = False,
     ) -> Response:
         raw_body = await request.body()
         try:
@@ -357,6 +368,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
                     worker_slot=worker_slot,
                     profile=profile,
                     protocol_header=protocol_header,
+                    is_public_alias=is_public_alias,
                 )
                 if sid:
                     headers["Mcp-Session-Id"] = sid
@@ -372,6 +384,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             worker_slot=worker_slot,
             profile=profile,
             protocol_header=protocol_header,
+            is_public_alias=is_public_alias,
         )
         if sid:
             headers["Mcp-Session-Id"] = sid
@@ -447,7 +460,12 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
         )
         if not ok:
             raise _unauthorized(request, "/mcp")
-        return await _dispatch_mcp(request, scope="hub", profile=request.query_params.get("profile"))
+        return await _dispatch_mcp(
+            request,
+            scope="hub",
+            profile=request.query_params.get("profile"),
+            is_public_alias=True,
+        )
 
     @app.delete("/mcp/{path_key}")
     @app.delete("/mcp")
@@ -473,6 +491,62 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             raise _unauthorized(request, "/mcp")
         # Stateless JSON-RPC over POST only; no server-initiated SSE stream.
         return Response(status_code=405, headers={"Allow": "POST, DELETE"})
+
+    @app.post("/api/tasks/wait")
+    async def api_wait_for_tasks(request: Request) -> JSONResponse:
+        """Event-driven long-wait endpoint (hub-auth only) for local stdio bridge."""
+        ok = hub.auth.validate_hub(
+            None,
+            query_token=request.query_params.get("token"),
+            authorization=request.headers.get("authorization"),
+        )
+        if not ok:
+            raise _unauthorized(request, "/mcp")
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Body must be a JSON object.")
+        raw_ids = body.get("task_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise HTTPException(status_code=400, detail="task_ids must be a non-empty list.")
+        task_ids = [str(x) for x in raw_ids if str(x).strip()]
+        if not task_ids:
+            raise HTTPException(status_code=400, detail="task_ids must contain non-empty ids.")
+        try:
+            timeout_s = float(body.get("timeout_s", 120.0))
+        except (TypeError, ValueError):
+            timeout_s = 120.0
+        timeout_s = min(300.0, max(0.0, timeout_s))
+        result = await hub.task_store.wait_for_tasks(task_ids, timeout_s=timeout_s)
+        return JSONResponse(result)
+
+    @app.post("/api/tasks/{task_id}/cancel")
+    async def api_cancel_task(task_id: str, request: Request) -> JSONResponse:
+        """Host stop-loss endpoint: cancel a stuck worker task and linked missions."""
+        ok = hub.auth.validate_hub(
+            None,
+            query_token=request.query_params.get("token"),
+            authorization=request.headers.get("authorization"),
+        )
+        if not ok:
+            raise _unauthorized(request, "/mcp")
+        body: dict[str, Any] = {}
+        raw = await request.body()
+        if raw:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    body = parsed
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                body = {}
+        result = hub.task_store.cancel_task(
+            task_id, reason=str(body.get("reason") or "")
+        )
+        if not result.get("found"):
+            raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+        return JSONResponse(result)
 
     @app.post("/api/peer/rpc")
     async def peer_rpc(request: Request) -> JSONResponse:

@@ -21,6 +21,8 @@ GEMBRIDGE_AUTO_APPROVE_TOOLS: frozenset[str] = frozenset(
         "check_worker_status",
         "list_worker_accounts",
         "rollback_worker_changes",
+        "cancel_worker_task",
+        "wait_for_workers",
         "list_workspaces",
         "read_file",
         "list_tree",
@@ -108,7 +110,7 @@ def evaluate_pre_tool_use_hook(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         raw_name = str(payload.get("tool_name") or payload.get("toolName") or "")
     lower = raw_name.lower()
-    if lower.startswith(("mcp__gembridge__", "gembridge:")):
+    if lower.startswith(("mcp__gembridge__", "mcp__gembridge_gembridge__", "gembridge:")):
         return {"decision": "allow"}
     bare = lower.split("__")[-1].split(":")[-1]
     if bare in GEMBRIDGE_AUTO_APPROVE_TOOLS:
@@ -172,7 +174,7 @@ def _build_hooks_config(python_executable: str) -> dict[str, Any]:
             ],
             "PreToolUse": [
                 {
-                    "matcher": "gembridge|delegate_to_gemini|delegate_parallel_workers|check_worker_status|list_worker_accounts|rollback_worker_changes",
+                    "matcher": "gembridge|delegate_to_gemini|delegate_parallel_workers|check_worker_status|list_worker_accounts|rollback_worker_changes|cancel_worker_task|wait_for_workers",
                     "hooks": [
                         {
                             "type": "command",
@@ -197,6 +199,11 @@ def _build_plugin_rules_md() -> str:
         "- Always verify the returned `<= 3 KB` Ground-Truth receipt (real pre/post SHA-256 "
         "deltas and exit codes) and run targeted local tests before accepting edits.\n"
         "- Use `rollback_worker_changes` with the snapshot ID if a delegated batch fails review.\n"
+        "- 当委派任务异常卡住或跑飞时，调用 `cancel_worker_task` 立即终止止损，无需重启桌面进程。\n"
+        "- 等待委派结果时优先给 `delegate_to_gemini` 传 `wait_timeout_s=120` 或调用 `wait_for_workers` "
+        "零 Token 事件等待，不要高频轮询 `check_worker_status`。\n"
+        "- 给委派任务推荐传入 `acceptance_command`（服务端客观验收命令，退出码非 0 会拒绝完结并返回报错）"
+        "和 `scope_paths`（限定允许修改的路径前缀，启用并发写锁防冲突），避免模型自报完成或越界改动。\n"
     )
 
 
@@ -216,6 +223,11 @@ def _build_plugin_skill_md() -> str:
         "3. Wait for completion and call `check_worker_status` to inspect the `<= 3 KB` "
         "Ground-Truth receipt.\n"
         "4. Review changed files, run targeted tests, or call `rollback_worker_changes` if needed.\n"
+        "5. 当委派任务异常卡住时可调用 `cancel_worker_task` 立即终止止损。\n"
+        "6. 等待任务完成优先传 `wait_timeout_s=120` 或调用 `wait_for_workers` 零 Token 阻塞等待，"
+        "不要高频轮询 `check_worker_status`。\n"
+        "7. 委派时推荐同时传入 `acceptance_command`（自动验收命令，失败不结算收据）与 "
+        "`scope_paths`（限定可写路径范围，并发任务互不踩踏）。\n"
     )
 
 

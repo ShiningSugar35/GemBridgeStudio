@@ -319,6 +319,8 @@ def build_tool_catalog() -> list[ToolSpec]:
                 "context_files": {"type": "array", "description": "Optional context file paths.", "items": {"type": "string"}},
                 "task_weight": _s("Routing weight.", enum=["fast", "deep"], default="deep"),
                 "max_turns": _i("Maximum supervision turns (1-50).", minimum=1, maximum=50, default=12),
+                "acceptance_command": _s("Optional shell command enforced by report_task_done before completion is accepted (must exit 0)."),
+                "scope_paths": {"type": "array", "description": "Optional relative/absolute path prefixes this task is allowed to modify.", "items": {"type": "string"}},
             },
             ["instructions"],
             ro=False,
@@ -394,6 +396,8 @@ def build_tool_catalog() -> list[ToolSpec]:
                             "path": _s("File path."),
                             "start_line": _i("First line.", minimum=1),
                             "end_line": _i("Last line.", minimum=1),
+                            "mode": {"type": "string", "enum": ["text", "outline"]},
+                            "max_symbols": _i("Maximum symbols for outline mode.", minimum=1, maximum=500),
                         },
                         ["path"],
                     ),
@@ -421,9 +425,19 @@ def build_tool_catalog() -> list[ToolSpec]:
 TOOL_CATALOG: tuple[ToolSpec, ...] = tuple(build_tool_catalog())
 
 
-def list_tools_for_scope(scope: ToolScope, profile: str | None = None) -> list[dict[str, Any]]:
-    """Return MCP Tool definitions visible on an endpoint and optional profile."""
-    hidden = PROFILE_HIDDEN.get((profile or "").strip().lower(), frozenset())
+def list_tools_for_scope(
+    scope: ToolScope,
+    profile: str | None = None,
+    is_public_alias: bool = False,
+) -> list[dict[str, Any]]:
+    """Return MCP Tool definitions visible on an endpoint and optional profile.
+
+    When reached via the /mcp public alias (web connector), hide dispatch_autonomous_mission
+    to prevent recursive self-delegation and save schema tokens; /mcp/hub keeps all 18 tools.
+    """
+    hidden = set(PROFILE_HIDDEN.get((profile or "").strip().lower(), frozenset()))
+    if is_public_alias:
+        hidden.add("dispatch_autonomous_mission")
     return [
         spec.to_mcp_dict()
         for spec in TOOL_CATALOG

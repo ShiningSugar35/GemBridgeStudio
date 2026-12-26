@@ -18,6 +18,7 @@ from fastapi import FastAPI
 
 from gembridge import cli, runtime
 from gembridge.backends import LocalBackend
+from gembridge.browser.pool import MultiAccountWorkerPool
 from gembridge.core import AppConfig, WorkspaceRoot
 from gembridge.gateway import CapabilityAuth, GemBridgeHub
 from gembridge.ui import ConfigStore, build_full_app
@@ -182,7 +183,13 @@ async def test_restart_api_is_local_csrf_protected_and_returns_new_port(tmp_path
     hub = GemBridgeHub({"local": be}, auth=CapabilityAuth(hub_key="k"), state_dir=tmp_path / "st")
     store = ConfigStore(tmp_path / "st")
     store.save(AppConfig(hub_key="k"))
-    app = build_full_app(hub, config_store=store, antigravity_home=tmp_path / "ag", enable_scheduler=False)
+    app = build_full_app(
+        hub,
+        config_store=store,
+        antigravity_home=tmp_path / "ag",
+        enable_scheduler=False,
+        worker_pool=MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage"),
+    )
 
     calls: list[str] = []
 
@@ -250,7 +257,13 @@ async def test_desktop_show_endpoint_and_successor_mode(tmp_path: Path, monkeypa
     hub = GemBridgeHub({"local": be}, auth=CapabilityAuth(hub_key="k"), state_dir=tmp_path / "st")
     store = ConfigStore(tmp_path / "st")
     store.save(AppConfig(hub_key="k"))
-    app = build_full_app(hub, config_store=store, antigravity_home=tmp_path / "ag", enable_scheduler=False)
+    app = build_full_app(
+        hub,
+        config_store=store,
+        antigravity_home=tmp_path / "ag",
+        enable_scheduler=False,
+        worker_pool=MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage"),
+    )
 
     shown = []
     captured: dict[str, Any] = {}
@@ -308,6 +321,7 @@ def test_desktop_js_bridge_keeps_window_private_and_not_introspectable() -> None
     assert set(public_members) == {
         "attach",
         "pick_folder",
+        "open_external",
         "window_minimize",
         "window_toggle_maximize",
         "window_close",

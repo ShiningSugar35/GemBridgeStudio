@@ -9,6 +9,7 @@ import json
 import os
 import posixpath
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -56,6 +57,8 @@ class MissionRecord:
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
+    acceptance_command: str | None = None
+    scope_paths: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,6 +75,8 @@ class MissionRecord:
             "checkpoints": self.checkpoints,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "acceptance_command": self.acceptance_command,
+            "scope_paths": self.scope_paths,
         }
 
 
@@ -90,6 +95,9 @@ class TaskRuntimeStore:
         self._missions: dict[str, MissionRecord] = {}
         self._snapshot_roots: dict[str, str] = {}  # snapshot_id -> backend_id
         self._snapshot_groups: dict[str, list[str]] = {}  # snapshot_id -> sibling ids
+        self._last_tool_call_at: dict[str, float] = {}
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        self._waiters_lock = threading.Lock()
         self._enqueue_listener: Callable[[TaskCapsule], None] | None = None
         if self.runs_dir is not None:
             self._load_persisted_missions()
@@ -101,13 +109,39 @@ class TaskRuntimeStore:
 
     def _load_persisted_missions(self) -> None:
         assert self.runs_dir is not None
+        allowed_m_keys = set(MissionRecord.__dataclass_fields__)
         for path in sorted(self.runs_dir.glob("mission_*.json")):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-                rec = MissionRecord(**raw)
+                if not isinstance(raw, dict):
+                    continue
+                rec = MissionRecord(**{k: v for k, v in raw.items() if k in allowed_m_keys})
                 self._missions[rec.mission_id] = rec
             except (OSError, json.JSONDecodeError, TypeError):
                 continue
+        for path in sorted(self.runs_dir.glob("task_*.json")):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                cap = TaskCapsule.model_validate(raw)
+                self._tasks[cap.task_id] = cap
+                self._ledgers.setdefault(
+                    cap.task_id,
+                    GroundTruthLedger(cap.task_id, snapshot_id=cap.snapshot_id),
+                )
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                continue
+        # Startup zombie repair: tasks left in-flight by a dead process must not stay running.
+        for rec in self._missions.values():
+            if rec.status in ("running", "queued", "pending"):
+                rec.status = "failed"
+                rec.updated_at = utc_now_iso()
+                rec.checkpoints.append({"turn": rec.turn, "action": "interrupted_by_restart"})
+                self._persist_mission(rec)
+        for cap in self._tasks.values():
+            if cap.status in ("running", "pending"):
+                cap.status = "failed"
+                cap.updated_at = utc_now_iso()
+                self._persist_task(cap)
 
     def _persist_mission(self, rec: MissionRecord) -> None:
         if self.runs_dir is None:
@@ -161,6 +195,8 @@ class TaskRuntimeStore:
                         {"turn": rec.turn, "account_id": account_id, "action": checkpoint_action}
                     )
                     self._persist_mission(rec)
+        if status == "needs_human":
+            self._notify_waiters()
 
     def get_task(self, task_id: str) -> TaskCapsule | None:
         with self._lock:
@@ -173,6 +209,10 @@ class TaskRuntimeStore:
                 ledger = GroundTruthLedger(task_id)
                 self._ledgers[task_id] = ledger
             return ledger
+
+    def get_existing_ledger(self, task_id: str) -> GroundTruthLedger | None:
+        with self._lock:
+            return self._ledgers.get(task_id)
 
     def register_snapshot(self, snapshot_id: str, backend_id: str) -> None:
         with self._lock:
@@ -253,11 +293,219 @@ class TaskRuntimeStore:
                     rec.status = status
                     rec.updated_at = utc_now_iso()
                     self._persist_mission(rec)
-            return receipt
+        self.prune_history()
+        self._notify_waiters()
+        return receipt
 
     def get_receipt(self, task_id: str) -> GroundTruthReceipt | None:
         with self._lock:
             return self._receipts.get(task_id)
+
+    def _notify_waiters(self) -> None:
+        """Wake event-driven waiters across threads via loop.call_soon_threadsafe."""
+        with self._waiters_lock:
+            snapshot = list(self._waiters)
+        dead: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        for loop, ev in snapshot:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                dead.append((loop, ev))
+        if dead:
+            with self._waiters_lock:
+                self._waiters = [item for item in self._waiters if item not in dead]
+
+    def _summarize_wait_ids(self, ids: list[str]) -> dict[str, Any]:
+        items: list[dict[str, Any]] = []
+        for raw_id in ids:
+            sid = str(raw_id)
+            m = self.get_mission(sid)
+            tid = m.task_id if m is not None else sid
+            cap = self.get_task(tid)
+            if m is None and cap is not None:
+                m = next((mm for mm in self.list_missions() if mm.task_id == tid), None)
+            if m is None and cap is None:
+                items.append(
+                    {
+                        "task_id": sid,
+                        "mission_id": None,
+                        "status": "not_found",
+                        "turn": 0,
+                        "receipt": None,
+                    }
+                )
+                continue
+            status = cap.status if cap is not None else (m.status if m else "not_found")
+            if m is not None and m.status in (
+                "completed", "failed", "cancelled", "needs_human", "paused"
+            ):
+                status = m.status
+            rcpt = self.get_receipt(tid)
+            items.append(
+                {
+                    "task_id": tid,
+                    "mission_id": m.mission_id if m is not None else None,
+                    "status": status,
+                    "turn": m.turn if m is not None else 0,
+                    "receipt": rcpt.model_dump() if rcpt is not None else None,
+                }
+            )
+        done_states = {"completed", "failed", "cancelled", "needs_human", "paused"}
+        all_done = bool(items) and all(it["status"] in done_states for it in items)
+        resolved = all(it["status"] in done_states or it["status"] == "not_found" for it in items)
+        return {"all_done": all_done, "resolved": resolved, "tasks": items}
+
+    async def wait_for_tasks(
+        self, task_ids: list[str], *, timeout_s: float = 120.0
+    ) -> dict[str, Any]:
+        """Event-driven wait (zero polling) until all target tasks resolve or deadline expires."""
+        ids = [str(x) for x in (task_ids or [])]
+        if not ids:
+            return {"all_done": True, "tasks": [], "timed_out": False}
+        loop = asyncio.get_running_loop()
+        ev = asyncio.Event()
+        entry = (loop, ev)
+        with self._waiters_lock:
+            self._waiters.append(entry)
+        deadline = loop.time() + max(0.0, float(timeout_s))
+        try:
+            while True:
+                ev.clear()
+                summary = self._summarize_wait_ids(ids)
+                if summary["resolved"]:
+                    return {
+                        "all_done": summary["all_done"],
+                        "tasks": summary["tasks"],
+                        "timed_out": False,
+                    }
+                rem = deadline - loop.time()
+                if rem <= 0:
+                    return {
+                        "all_done": summary["all_done"],
+                        "tasks": summary["tasks"],
+                        "timed_out": True,
+                    }
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=rem)
+                except TimeoutError:
+                    final_summary = self._summarize_wait_ids(ids)
+                    return {
+                        "all_done": final_summary["all_done"],
+                        "tasks": final_summary["tasks"],
+                        "timed_out": not final_summary["resolved"],
+                    }
+        finally:
+            with self._waiters_lock:
+                if entry in self._waiters:
+                    self._waiters.remove(entry)
+
+    def recent_completed_for_project(
+        self, project_id: str, *, limit: int = 3
+    ) -> list[dict[str, Any]]:
+        """Return compact summaries of recent completed tasks in the same project."""
+        lim = max(0, int(limit))
+        if lim == 0:
+            return []
+        rows: list[tuple[str, int, dict[str, Any]]] = []
+        with self._lock:
+            for idx, (tid, cap) in enumerate(self._tasks.items()):
+                if cap.project_id != project_id or cap.status != "completed":
+                    continue
+                rcpt = self._receipts.get(tid)
+                files = [str(f.path) for f in (rcpt.files_changed if rcpt else [])][:8]
+                summary = (rcpt.summary if rcpt else "") or ""
+                rows.append(
+                    (
+                        cap.updated_at or "",
+                        idx,
+                        {
+                            "task_id": tid,
+                            "title": cap.title or "",
+                            "summary": summary[:300],
+                            "files_changed": files,
+                        },
+                    )
+                )
+        rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+        return [item for _, _, item in rows[:lim]]
+
+    def prune_history(self, max_terminal: int = 100) -> int:
+        """Bound terminal history in memory and runs/*.json to newest max_terminal entries."""
+        with self._lock:
+            limit = max(0, int(max_terminal))
+            terminal = [
+                m for m in self._missions.values()
+                if m.status in ("completed", "failed", "cancelled")
+            ]
+            if len(terminal) <= limit:
+                return 0
+            ordered = sorted(
+                enumerate(terminal), key=lambda pair: (pair[1].updated_at or "", pair[0])
+            )
+            remove_count = len(terminal) - limit
+            to_remove = [m for _, m in ordered[:remove_count]]
+            tids = {m.task_id for m in to_remove}
+            for m in to_remove:
+                self._missions.pop(m.mission_id, None)
+                if self.runs_dir is not None:
+                    with contextlib.suppress(OSError):
+                        (self.runs_dir / f"{m.mission_id}.json").unlink(missing_ok=True)
+            for tid in tids:
+                self._tasks.pop(tid, None)
+                self._ledgers.pop(tid, None)
+                self._receipts.pop(tid, None)
+                self._last_tool_call_at.pop(tid, None)
+                if self.runs_dir is not None:
+                    with contextlib.suppress(OSError):
+                        (self.runs_dir / f"task_{tid}.json").unlink(missing_ok=True)
+            return len(to_remove)
+
+    def cancel_task(self, task_id: str, *, reason: str = "") -> dict[str, Any]:
+        """Cancel a running/pending worker task and linked missions to stop supervision."""
+        result: dict[str, Any] = {}
+        with self._lock:
+            cap = self._tasks.get(task_id)
+            missions = [
+                m
+                for m in self._missions.values()
+                if m.task_id == task_id or m.mission_id == task_id
+            ]
+            if cap is None and not missions:
+                result = {"ok": False, "found": False, "task_id": task_id}
+            else:
+                real_task_id = cap.task_id if cap is not None else missions[0].task_id
+                if cap is None:
+                    cap = self._tasks.get(real_task_id)
+                now = utc_now_iso()
+                if cap is not None:
+                    cap.status = "cancelled"
+                    if reason:
+                        cap.metadata["cancel_reason"] = reason[:200]
+                    cap.updated_at = now
+                    self._persist_task(cap)
+                for rec in self._missions.values():
+                    if rec.task_id == real_task_id and rec.status not in (
+                        "completed",
+                        "failed",
+                        "cancelled",
+                    ):
+                        rec.status = "cancelled"
+                        rec.updated_at = now
+                        rec.checkpoints.append(
+                            {"turn": rec.turn, "action": "cancelled_by_host", "note": reason[:120]}
+                        )
+                        self._persist_mission(rec)
+                self._receipts.pop(real_task_id, None)
+                result = {
+                    "ok": True,
+                    "found": True,
+                    "task_id": real_task_id,
+                    "status": "cancelled",
+                }
+        if result.get("ok"):
+            self.prune_history()
+            self._notify_waiters()
+        return result
 
     def create_mission(
         self,
@@ -269,6 +517,8 @@ class TaskRuntimeStore:
         context_files: list[str] | None = None,
         task_weight: Literal["fast", "deep"] = "deep",
         max_turns: int = 12,
+        acceptance_command: str | None = None,
+        scope_paths: list[str] | None = None,
     ) -> MissionRecord:
         with self._lock:
             mission_id = f"mission_{uuid.uuid4().hex[:10]}"
@@ -280,6 +530,8 @@ class TaskRuntimeStore:
                 title=title or instructions[:48],
                 instructions=instructions,
                 context_files=list(context_files or []),
+                acceptance_command=acceptance_command,
+                scope_paths=list(scope_paths or []),
                 task_weight=task_weight,
                 status="pending",
                 metadata={"mission_id": mission_id},
@@ -295,6 +547,8 @@ class TaskRuntimeStore:
                 status="queued",
                 max_turns=max_turns,
                 context_files=list(context_files or []),
+                acceptance_command=acceptance_command,
+                scope_paths=list(scope_paths or []),
             )
             self._missions[mission_id] = rec
             self._persist_mission(rec)
@@ -364,6 +618,8 @@ class TaskRuntimeStore:
                             }
                         )
                         self._persist_mission(rec)
+        if paused:
+            self._notify_waiters()
         return paused
 
     def resume_paused_for_account(
@@ -423,6 +679,24 @@ class ToolDispatcher:
         self.compactor = OutputCompactor(max_bytes=output_max_bytes, redact=True)
         self._apply_lock = asyncio.Lock()
         self.availability_checker: Callable[[], tuple[bool, str]] | None = None
+        self._last_tool_call_at: dict[str, float] = self.task_store._last_tool_call_at
+        self.on_tool_activity: Callable[[str | None, str, bool], None] | None = None
+
+    def last_tool_call_at(self, task_id: str) -> float | None:
+        """Return monotonic timestamp of the most recent tool call for task_id (if any)."""
+        return self._last_tool_call_at.get(str(task_id))
+
+    def _resolve_task_id(self, task_id: Any, worker_slot: str | None = None) -> str | None:
+        """Auto-associate an omitted task_id with the worker's running task (or sole running task)."""
+        if task_id is not None and str(task_id).strip():
+            return str(task_id)
+        running = self.task_store.running_tasks()
+        if worker_slot:
+            matched = [c for c in running if c.account_id == worker_slot]
+            return matched[0].task_id if matched else None
+        if len(running) == 1:
+            return running[0].task_id
+        return None
 
     def _get_backend(self, backend_id: str | None) -> tuple[str, ExecutionBackend]:
         bid = backend_id or self.default_backend_id
@@ -442,7 +716,7 @@ class ToolDispatcher:
     @staticmethod
     def _number_lines(content: str, start_line: int) -> str:
         parts = content.splitlines(keepends=True)
-        return "".join(f"{start_line + i:>6}: {line}" for i, line in enumerate(parts))
+        return "".join(f"{start_line + i}|{line}" for i, line in enumerate(parts))
 
     def _file_payload(self, r: Any) -> dict[str, Any]:
         actual_end = r.actual_end_line if r.actual_end_line is not None else r.end_line
@@ -455,20 +729,20 @@ class ToolDispatcher:
                 f"Truncated at line {actual_end}/{r.total_lines}. "
                 f"Call read_file with start_line={next_start} to continue."
             )
-        return {
+        raw = {
             "path": r.path,
             "sha256": r.sha256,
             "total_bytes": r.total_bytes,
             "total_lines": r.total_lines,
             "start_line": r.start_line,
             "end_line": actual_end,
-            "actual_end_line": actual_end,
             "next_start_line": next_start,
             "truncated": r.truncated,
             "show_line_numbers": r.show_line_numbers,
             "continuation": continuation,
             "content": r.content,
         }
+        return {k: v for k, v in raw.items() if v is not None and v != []}
 
     async def _read_text_file(
         self, be: ExecutionBackend, path: str, args: dict[str, Any]
@@ -515,6 +789,16 @@ class ToolDispatcher:
         worker_slot: str | None = None,
     ) -> dict[str, Any]:
         args = dict(arguments or {})
+        resolved_tid = self._resolve_task_id(args.get("task_id"), worker_slot)
+        if resolved_tid:
+            self._last_tool_call_at[resolved_tid] = time.monotonic()
+            if self.on_tool_activity is not None and name != "get_pending_task":
+                with contextlib.suppress(Exception):
+                    cap_act = self.task_store.get_task(resolved_tid)
+                    if cap_act is not None:
+                        self.on_tool_activity(cap_act.account_id, cap_act.project_id, False)
+        if name in ("apply_changeset", "exec_command") and not args.get("task_id") and resolved_tid:
+            args["task_id"] = resolved_tid
         if name == "list_workspaces":
             return self._list_workspaces()
         if name == "read_file":
@@ -567,18 +851,17 @@ class ToolDispatcher:
                 kw["context_lines"] = int(args.get("context_lines", 0))
                 kw["include_hidden"] = bool(args.get("include_hidden", False))
             sr = await be.search_text(query, args.get("path", "."), **kw)
+            matches_out = []
+            for m in sr.matches:
+                row: dict[str, Any] = {"path": m.path, "line": m.line, "text": m.text}
+                if m.context_before:
+                    row["context_before"] = m.context_before
+                if m.context_after:
+                    row["context_after"] = m.context_after
+                matches_out.append(row)
             return {
                 "query": sr.query,
-                "matches": [
-                    {
-                        "path": m.path,
-                        "line": m.line,
-                        "text": m.text,
-                        "context_before": m.context_before,
-                        "context_after": m.context_after,
-                    }
-                    for m in sr.matches
-                ],
+                "matches": matches_out,
                 "truncated": sr.truncated,
                 "scanned_files": sr.scanned_files,
             }
@@ -620,7 +903,7 @@ class ToolDispatcher:
             )
             if cap is None:
                 return {"has_task": False}
-            return {"has_task": True, "task": cap.model_dump()}
+            return {"has_task": True, "task": await self._hydrate_pending_task(cap)}
         if name == "apply_changeset":
             return await self._apply_changeset(args)
         if name == "exec_command":
@@ -656,11 +939,46 @@ class ToolDispatcher:
         if name == "rollback_changeset":
             return self._rollback_changeset(args)
         if name == "report_task_done":
+            tid = str(args["task_id"])
+            req_status = args.get("status", "completed")
+            cap = self.task_store.get_task(tid)
+            if req_status == "completed" and cap is not None and cap.acceptance_command:
+                _, be_acc = self._get_backend(cap.backend_id)
+                vres = await be_acc.exec_command(cap.acceptance_command, timeout_s=180.0)
+                self.task_store.get_or_create_ledger(tid).record_command(
+                    vres.command,
+                    exit_code=vres.exit_code,
+                    duration_ms=vres.duration_ms,
+                    timed_out=vres.timed_out,
+                    stdout=vres.stdout,
+                    stderr=vres.stderr,
+                )
+                if vres.exit_code != 0:
+                    return {
+                        "task_id": tid,
+                        "status": "verification_failed",
+                        "accepted": False,
+                        "acceptance_command": cap.acceptance_command,
+                        "exit_code": vres.exit_code,
+                        "stdout": vres.stdout,
+                        "stderr": vres.stderr,
+                        "message": (
+                            "Acceptance gate failed (exit_code != 0). "
+                            "Fix the errors above and call report_task_done again."
+                        ),
+                    }
             receipt = self.task_store.complete_task(
-                str(args["task_id"]),
-                status=args.get("status", "completed"),
+                tid,
+                status=req_status,
                 summary=str(args.get("summary", "")),
             )
+            if receipt.status == "completed" and self.on_tool_activity is not None:
+                with contextlib.suppress(Exception):
+                    cap_done = self.task_store.get_task(tid) or cap
+                    if cap_done is not None:
+                        self.on_tool_activity(
+                            cap_done.account_id, cap_done.project_id, True
+                        )
             return receipt.model_dump()
         if name == "dispatch_autonomous_mission":
             bid, _ = self._get_backend(args.get("backend_id"))
@@ -684,6 +1002,8 @@ class ToolDispatcher:
                 context_files=list(args.get("context_files") or []),
                 task_weight=args.get("task_weight", "deep"),
                 max_turns=int(args.get("max_turns", 12)),
+                acceptance_command=args.get("acceptance_command"),
+                scope_paths=list(args.get("scope_paths") or []),
             )
             return {
                 "mission_id": rec.mission_id,
@@ -751,6 +1071,93 @@ class ToolDispatcher:
         available = ", ".join(s.name for s in TOOL_CATALOG)
         raise ValueError(f"Unknown MCP tool: {name!r}. Available tools: {available}")
 
+    async def _try_read_outline(
+        self, be: ExecutionBackend, path: str, max_symbols: int
+    ) -> dict[str, Any] | None:
+        try:
+            return await self._read_outline(be, path, max_symbols)
+        except Exception:  # noqa: BLE001 - unreadable context file must not block claim
+            return None
+
+    async def _hydrate_pending_task(self, cap: TaskCapsule) -> dict[str, Any]:
+        """Attach workspace roots, AST context outlines, progress, and completion gate (<=6 KB)."""
+        data = cap.model_dump()
+        be: ExecutionBackend | None = None
+        bid = cap.backend_id
+        try:
+            bid, be = self._get_backend(cap.backend_id)
+        except KeyError:
+            try:
+                bid, be = self._get_backend(None)
+            except KeyError:
+                be = None
+
+        workspace_roots: list[dict[str, Any]] = []
+        if be is not None:
+            if isinstance(be, LocalBackend):
+                workspace_roots = [
+                    {"root_id": rcfg.root_id, "path": str(canon)}
+                    for rcfg, canon in be.router.roots
+                ]
+            else:
+                remote_root = getattr(be, "remote_root", None) or getattr(be, "root_path", "")
+                workspace_roots = [{"root_id": bid, "path": str(remote_root)}]
+
+        context_outlines: list[dict[str, Any]] = []
+        if be is not None:
+            for rel in list(cap.context_files or [])[:20]:
+                outline = await self._try_read_outline(be, str(rel), 60)
+                if outline is None:
+                    continue
+                syms = [
+                    {"name": s.get("name"), "line": s.get("line")}
+                    for s in (outline.get("symbols") or [])[:60]
+                ]
+                context_outlines.append({"path": str(rel), "symbols": syms})
+
+        progress_so_far: list[dict[str, str]] = []
+        ledger = self.task_store.get_existing_ledger(cap.task_id)
+        if ledger is not None:
+            progress_so_far = [
+                {"path": fc.path, "action": fc.action} for fc in ledger.changed_files()
+            ]
+
+        # Never touch instructions here: the 6144-byte budget only caps hydrated extras.
+        data["workspace_roots"] = workspace_roots
+        data["context_outlines"] = context_outlines
+        data["progress_so_far"] = progress_so_far
+        data["recent_project_digest"] = self.task_store.recent_completed_for_project(
+            cap.project_id, limit=3
+        )
+        data["completion_gate"] = "运行验证命令确认 exit_code=0 后再调用 report_task_done"
+
+        budget = 6144
+
+        def _extras_size() -> int:
+            extras = {
+                "workspace_roots": data["workspace_roots"],
+                "context_outlines": data["context_outlines"],
+                "progress_so_far": data["progress_so_far"],
+                "recent_project_digest": data["recent_project_digest"],
+            }
+            blob = json.dumps(extras, ensure_ascii=False, separators=(",", ":"))
+            return len(blob.encode("utf-8"))
+
+        while data["context_outlines"] and _extras_size() > budget:
+            target = max(data["context_outlines"], key=lambda item: len(item.get("symbols") or []))
+            syms = target.get("symbols") or []
+            if len(syms) > 8:
+                target["symbols"] = syms[: max(8, len(syms) // 2)]
+            else:
+                data["context_outlines"].remove(target)
+        while data["recent_project_digest"] and _extras_size() > budget:
+            data["recent_project_digest"].pop()
+        while data["progress_so_far"] and _extras_size() > budget:
+            data["progress_so_far"].pop(0)
+        while len(data["workspace_roots"]) > 1 and _extras_size() > budget:
+            data["workspace_roots"].pop()
+        return data
+
     async def _read_files(self, args: dict[str, Any]) -> dict[str, Any]:
         files = args.get("files")
         if not isinstance(files, list) or not files:
@@ -770,6 +1177,19 @@ class ToolDispatcher:
                 continue
             pending = max(1, len(files[:20]) - idx)
             per_budget = min(remaining, max(8192, remaining // pending))
+            if str(item.get("mode") or "text").lower() == "outline":
+                try:
+                    piece = await self._read_outline(
+                        be, str(item["path"]), int(item.get("max_symbols") or 200)
+                    )
+                except Exception as exc:  # noqa: BLE001 - keep batch going on single-file error
+                    piece = {"path": str(item["path"]), "error": str(exc)}
+                used = len(
+                    json.dumps(piece, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                remaining = max(0, remaining - used)
+                results.append(piece)
+                continue
             piece = await self._read_text_file(
                 be,
                 str(item["path"]),
@@ -849,6 +1269,72 @@ class ToolDispatcher:
         except FileNotFoundError:
             return False, None
 
+    def _canon_compare_path(self, backend: ExecutionBackend, p: str) -> str:
+        s = str(p).strip()
+        if isinstance(backend, LocalBackend):
+            with contextlib.suppress(Exception):
+                _, _, canon = backend.router.resolve(s)
+                return os.path.normcase(os.path.normpath(str(canon)))
+        return os.path.normcase(os.path.normpath(os.path.abspath(s)))
+
+    def _path_in_scopes(
+        self, canon_target: str, scopes: list[str], backend: ExecutionBackend
+    ) -> bool:
+        for sp in scopes:
+            s_norm = self._canon_compare_path(backend, sp).rstrip("\\/")
+            if canon_target == s_norm or canon_target.startswith(s_norm + os.sep):
+                return True
+        return False
+
+    def _check_write_scope_and_locks(
+        self,
+        task_id: str | None,
+        backend: ExecutionBackend,
+        target_paths: list[str],
+    ) -> None:
+        """Enforce task scope_paths allowlist and mutual exclusion across running tasks."""
+        task = self.task_store.get_task(task_id) if task_id else None
+        if task is None and task_id:
+            rec = self.task_store.get_mission(task_id)
+            if rec is not None:
+                task = self.task_store.get_task(rec.task_id)
+        if task is not None and task.scope_paths:
+            for p in target_paths:
+                canon_t = self._canon_compare_path(backend, p)
+                if not self._path_in_scopes(canon_t, list(task.scope_paths), backend):
+                    raise PermissionError(
+                        f"Path {p!r} is outside assigned task scope_paths={task.scope_paths}"
+                    )
+
+        running_others = [
+            t for t in self.task_store.running_tasks() if t.task_id != task_id
+        ]
+        if not running_others:
+            return
+        canon_targets = [
+            (p, self._canon_compare_path(backend, p)) for p in target_paths
+        ]
+        for other in running_others:
+            ledger = self.task_store.get_existing_ledger(other.task_id)
+            changed = (
+                {
+                    self._canon_compare_path(backend, fc.path)
+                    for fc in ledger.changed_files()
+                }
+                if ledger is not None
+                else set()
+            )
+            for raw_p, canon_t in canon_targets:
+                locked_by_changes = canon_t in changed
+                locked_by_scope = bool(other.scope_paths) and self._path_in_scopes(
+                    canon_t, list(other.scope_paths), backend
+                )
+                if locked_by_changes or locked_by_scope:
+                    raise ChangesetConflictError(
+                        f"Path {raw_p!r} is currently locked by concurrent running task "
+                        f"{other.task_id}"
+                    )
+
     async def _apply_changeset(self, args: dict[str, Any]) -> dict[str, Any]:
         bid, be = self._get_backend(args.get("backend_id"))
         raw_ops = args.get("operations") or []
@@ -859,6 +1345,10 @@ class ToolDispatcher:
         note = redact_secrets(str(args.get("note", "apply_changeset")))
 
         async with self._apply_lock:
+            write_targets = [op.path for op in ops] + [
+                op.destination for op in ops if op.op == "move" and op.destination
+            ]
+            self._check_write_scope_and_locks(task_id, be, write_targets)
             # Phase 1: Optimistic SHA-256 lock pre-check across ALL files before any write
             pre_state: dict[str, tuple[bool, str | None]] = {}
             for op in ops:

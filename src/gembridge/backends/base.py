@@ -106,8 +106,14 @@ class BgTaskInfo:
     pid: int | None = None
 
 
+_PATCH_RETRY_HINT = (
+    "Call read_file(start_line=..., end_line=...) to re-read exact lines before patching."
+)
+
+
 def apply_patch_text(original: str, patch_text: str) -> tuple[str, int]:
     """Apply either SEARCH/REPLACE blocks or unified diff hunks to text."""
+    total_lines = len(original.splitlines())
     blocks = list(_SEARCH_BLOCK_RE.finditer(patch_text))
     if blocks:
         updated = original
@@ -117,19 +123,25 @@ def apply_patch_text(original: str, patch_text: str) -> tuple[str, int]:
             replace_str = match.group(2)
             count = updated.count(search_str)
             if count == 0:
-                raise ValueError(f"SEARCH block not found (block #{applied + 1}).")
+                raise ValueError(
+                    f"SEARCH block not found (block #{applied + 1}). "
+                    f"Current file total_lines={total_lines}. {_PATCH_RETRY_HINT}"
+                )
             if count > 1:
                 raise ValueError(
-                    f"SEARCH block #{applied + 1} is ambiguous ({count} occurrences)."
+                    f"SEARCH block #{applied + 1} is ambiguous ({count} occurrences). "
+                    f"Current file total_lines={total_lines}. {_PATCH_RETRY_HINT}"
                 )
             updated = updated.replace(search_str, replace_str, 1)
             applied += 1
         return updated, applied
 
-    return _apply_unified_diff(original, patch_text)
+    return _apply_unified_diff(original, patch_text, total_lines=total_lines)
 
 
-def _apply_unified_diff(original: str, diff_text: str) -> tuple[str, int]:
+def _apply_unified_diff(
+    original: str, diff_text: str, *, total_lines: int | None = None
+) -> tuple[str, int]:
     raw_lines = diff_text.splitlines()
     had_trailing_newline = original.endswith("\n")
     lines = original.splitlines()
@@ -163,8 +175,13 @@ def _apply_unified_diff(original: str, diff_text: str) -> tuple[str, int]:
         else:
             idx += 1
 
+    if total_lines is None:
+        total_lines = len(lines)
     if not hunks:
-        raise ValueError("Patch contains neither SEARCH/REPLACE blocks nor unified diff hunks.")
+        raise ValueError(
+            f"Patch contains neither SEARCH/REPLACE blocks nor unified diff hunks. "
+            f"Current file total_lines={total_lines}. {_PATCH_RETRY_HINT}"
+        )
 
     offset = 0
     for hunk_num, (old_start, body) in enumerate(hunks, start=1):
@@ -184,7 +201,8 @@ def _apply_unified_diff(original: str, diff_text: str) -> tuple[str, int]:
             if len(hits) != 1:
                 raise ValueError(
                     f"Unified diff hunk #{hunk_num} failed to match cleanly "
-                    f"(expected line {old_start}, matches={len(hits)})."
+                    f"(expected line {old_start}, matches={len(hits)}). "
+                    f"Current file total_lines={total_lines}. {_PATCH_RETRY_HINT}"
                 )
             pos = hits[0]
 

@@ -148,7 +148,12 @@ async def test_pipeline1_end_to_end_stdio_to_cdp_to_receipt_and_rollback(tmp_pat
     local_be = LocalBackend([WorkspaceRoot(root_id="repo", path=str(ws), is_primary=True)])
     auth = CapabilityAuth(hub_key="e2e-hub-key", worker_keys={"acct1": "e2e-worker-key"})
     hub = GemBridgeHub({"local": local_be}, auth=auth, state_dir=tmp_path / "state")
-    app = build_full_app(hub, config_store=ConfigStore(tmp_path / "state"), antigravity_home=tmp_path / "ag")
+    app = build_full_app(
+        hub,
+        config_store=ConfigStore(tmp_path / "state"),
+        antigravity_home=tmp_path / "ag",
+        worker_pool=MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage"),
+    )
     transport = httpx.ASGITransport(app=app)
 
     # 1. Host agent delegates task via stdio_bridge
@@ -169,7 +174,9 @@ async def test_pipeline1_end_to_end_stdio_to_cdp_to_receipt_and_rollback(tmp_pat
     async def _factory(slot) -> CDPClient:
         return cdp
 
-    pool = MultiAccountWorkerPool(cdp_factory=_factory, base_cdp_port=9455)
+    pool = MultiAccountWorkerPool(
+        cdp_factory=_factory, base_cdp_port=9455, storage_root=tmp_path / "browser_storage"
+    )
     pool.register_account(AccountSlotConfig(account_id="acct1", profile_dir=str(tmp_path / "p1")))
     capsule = hub.task_store.get_task(task_id)
     assert capsule is not None
@@ -261,7 +268,12 @@ async def test_pipeline2_multi_root_ssh_mission_and_ralph_loop(tmp_path: Path) -
 
     auth = CapabilityAuth(hub_key="p2-key")
     hub = GemBridgeHub({"local": local_be, "cloud": ssh_be}, auth=auth, state_dir=tmp_path / "p2_state")
-    app = build_full_app(hub, config_store=ConfigStore(tmp_path / "p2_state"), antigravity_home=tmp_path / "ag2")
+    app = build_full_app(
+        hub,
+        config_store=ConfigStore(tmp_path / "p2_state"),
+        antigravity_home=tmp_path / "ag2",
+        worker_pool=MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage2"),
+    )
     transport = httpx.ASGITransport(app=app)
 
     async with httpx.AsyncClient(transport=transport, base_url="https://demo.trycloudflare.com") as client:

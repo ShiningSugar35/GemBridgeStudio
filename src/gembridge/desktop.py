@@ -78,6 +78,14 @@ class DesktopJSBridge:
             return ""
         return str(result[0])
 
+    def open_external(self, url: str) -> bool:
+        """Open an https:// URL in the user's system default browser."""
+        import webbrowser
+        target = str(url or "").strip()
+        if not target.startswith("https://"):
+            return False
+        return bool(webbrowser.open(target))
+
     # --- Frameless native title-bar controls (Windows) -----------------------
     def _hwnd(self) -> int:
         if sys.platform != "win32":

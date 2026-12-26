@@ -220,6 +220,8 @@ async def test_stdio_bridge_forwards_to_hub(tmp_path: Path) -> None:
         "check_worker_status",
         "list_worker_accounts",
         "rollback_worker_changes",
+        "cancel_worker_task",
+        "wait_for_workers",
     }
 
     mission_sc = by_id[3]["result"]["structuredContent"]

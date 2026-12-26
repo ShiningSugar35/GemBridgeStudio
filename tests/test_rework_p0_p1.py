@@ -111,7 +111,9 @@ async def test_p0_1_lifespan_scheduler_dispatches_and_supervises(tmp_path: Path)
         cli_cdp._ws = rec
         return cli_cdp
 
-    pool = MultiAccountWorkerPool(cdp_factory=cdp_factory, idle_hibernate_s=300.0)
+    pool = MultiAccountWorkerPool(
+        cdp_factory=cdp_factory, idle_hibernate_s=300.0, storage_root=tmp_path / "browser_storage"
+    )
     pool.register_account(AccountSlotConfig(account_id="acct1", profile_dir=str(tmp_path / "p1")))
     scheduler = BackgroundMissionScheduler(hub, pool, supervise_interval_s=0.1, hibernate_interval_s=60.0)
     app = build_full_app(
@@ -238,7 +240,7 @@ async def test_p1_1_and_p1_2_visibility_backends_tcp_probe_and_tokens(tmp_path: 
         c._ws = rec
         return c
 
-    pool = MultiAccountWorkerPool(cdp_factory=cdp_factory)
+    pool = MultiAccountWorkerPool(cdp_factory=cdp_factory, storage_root=tmp_path / "browser_storage")
     app = build_full_app(
         hub,
         config_store=cfg_store,
@@ -396,6 +398,7 @@ async def test_p1_1_and_p1_2_visibility_backends_tcp_probe_and_tokens(tmp_path: 
             which=lambda _: None,
             use_registry=False,
         ),
+        storage_root=tmp_path / "browser_storage",
     )
     no_browser_pool.register_account(AccountSlotConfig(account_id="solo", profile_dir=str(tmp_path / "solo")))
     app_no_browser = build_full_app(
