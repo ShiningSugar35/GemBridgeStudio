@@ -1,0 +1,211 @@
+"""Usage-aware account selection, refresh orchestration, and availability checks."""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from typing import Any
+
+from gembridge.browser.pool import FanoutAssignment, MultiAccountWorkerPool, WorkerSlotState
+from gembridge.browser.usage import (
+    UsageSnapshot,
+    build_usage_snapshot,
+    is_usage_exhausted,
+    usage_used_percent,
+)
+from gembridge.core.models import TaskCapsule
+
+USAGE_REFRESH_INTERVAL_S = 300.0
+
+
+def slot_is_connected(slot: WorkerSlotState) -> bool:
+    """Connected Gemini account = enabled, not paused, and no pending login/verification."""
+    return slot.config.enabled and not slot.paused and not slot.needs_human
+
+
+def slot_is_usable(slot: WorkerSlotState) -> bool:
+    """Dispatch-usable = connected AND current usage not exhausted."""
+    if not slot_is_connected(slot):
+        return False
+    current = slot.usage.current_usage if slot.usage is not None else None
+    return not is_usage_exhausted(current)
+
+
+def connected_account_count(pool: MultiAccountWorkerPool) -> int:
+    """Display statistic: how many Gemini accounts can currently connect (ignores usage)."""
+    return sum(1 for s in pool.slots.values() if slot_is_connected(s))
+
+
+def usable_account_count(pool: MultiAccountWorkerPool) -> int:
+    """Workbench / Doctor statistic: connected accounts, intentionally ignoring usage."""
+    return connected_account_count(pool)
+
+
+def availability_status(pool: MultiAccountWorkerPool) -> tuple[bool, str]:
+    enabled = [s for s in pool.slots.values() if s.config.enabled]
+    if not enabled:
+        # No configured account quota to judge yet: keep legacy queueing behavior.
+        return True, ""
+    if any(slot_is_usable(s) for s in enabled):
+        return True, ""
+    paused = [s for s in enabled if s.paused]
+    exhausted = [
+        s
+        for s in enabled
+        if s.usage is not None and is_usage_exhausted(s.usage.current_usage)
+    ]
+    if len(paused) + len(exhausted) >= len(enabled):
+        return False, "all Gemini accounts are paused or current usage is exhausted (100%)"
+    return False, "no usable Gemini account (login or verification required)"
+
+
+def usage_ratio(slot: WorkerSlotState) -> float:
+    pct = usage_used_percent(slot.usage.current_usage if slot.usage else None)
+    return (pct / 100.0) if pct is not None else 0.0
+
+
+def plan_balanced_fanout(
+    pool: MultiAccountWorkerPool,
+    project_id: str,
+    tasks: list[TaskCapsule],
+    *,
+    task_counts: dict[str, int] | None = None,
+    use_git_worktrees: bool = True,
+) -> list[FanoutAssignment]:
+    """Assign tasks by lowest (active tasks + usage ratio); approximate is enough."""
+    eligible = [s for s in pool.slots.values() if slot_is_usable(s)]
+    if not eligible:
+        raise RuntimeError("No usable Gemini account available for dispatch.")
+    counts = {
+        s.config.account_id: int((task_counts or {}).get(s.config.account_id, 0))
+        for s in eligible
+    }
+    assignments: list[FanoutAssignment] = []
+    for capsule in tasks:
+        slot = min(
+            eligible,
+            key=lambda s: (
+                counts[s.config.account_id] + usage_ratio(s),
+                counts[s.config.account_id],
+                usage_ratio(s),
+            ),
+        )
+        aid = slot.config.account_id
+        counts[aid] += 1
+        branch = (
+            f"gembridge/{project_id}/{capsule.task_id}"
+            if use_git_worktrees and len(tasks) > 1
+            else None
+        )
+        capsule.account_id = aid
+        assignments.append(
+            FanoutAssignment(
+                task_id=capsule.task_id,
+                account_id=aid,
+                project_id=project_id,
+                worktree_branch=branch,
+            )
+        )
+    return assignments
+
+
+def _previous_fields(prev: UsageSnapshot | None) -> dict[str, Any]:
+    if prev is None:
+        return {"current_usage": None, "weekly_limit": None, "fetched_at": None}
+    return {
+        "current_usage": prev.current_usage,
+        "weekly_limit": prev.weekly_limit,
+        "fetched_at": prev.fetched_at,
+    }
+
+
+async def refresh_usage(
+    pool: MultiAccountWorkerPool,
+    account_id: str,
+    *,
+    wake_if_hibernated: bool = False,
+) -> UsageSnapshot:
+    """Refresh one account's usage limits silently; optionally wake then re-hibernate."""
+    slot = pool.slots.get(account_id)
+    if slot is None:
+        return UsageSnapshot(error="unknown account")
+    previous = slot.usage
+    started_tmp = False
+    try:
+        if slot.cdp_client is None or slot.hibernated:
+            if not wake_if_hibernated:
+                return previous or UsageSnapshot(error="account browser is hibernated")
+            await pool.ensure_started(account_id, visible=False)
+            started_tmp = True
+        assert slot.cdp_client is not None
+        page_sid = await slot.cdp_client.ensure_page_session()
+        await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
+        detected_email = await slot.cdp_client.detect_signed_in_email(session_id=page_sid)
+        if detected_email:
+            slot.config.email = detected_email
+            slot.needs_human = False
+        elif await slot.cdp_client.check_needs_human_auth(session_id=page_sid):
+            slot.needs_human = True
+            slot.usage = UsageSnapshot(**_previous_fields(previous), ok=False, error="login required")
+            return slot.usage
+        raw = await slot.cdp_client.fetch_usage_limits(session_id=page_sid)
+        if isinstance(raw, dict) and raw.get("ok") and raw.get("text"):
+            snap = build_usage_snapshot(str(raw["text"]))
+            if snap.ok:
+                slot.usage = snap
+                slot.needs_human = False
+                return snap
+            slot.usage = UsageSnapshot(**_previous_fields(previous), ok=False, error=snap.error)
+            return slot.usage
+        reason = str((raw.get("reason") if isinstance(raw, dict) else "") or "")
+        if not reason and isinstance(raw, dict):
+            reason = (
+                "usage page unavailable "
+                f"(settings={raw.get('found_settings')}, item={raw.get('found_item')})"
+            )
+        if reason == "login_required":
+            slot.needs_human = True
+            reason = "login required"
+        slot.usage = UsageSnapshot(**_previous_fields(previous), ok=False, error=reason)
+        return slot.usage
+    except Exception as exc:  # noqa: BLE001 - usage refresh must never break task dispatch
+        slot.usage = UsageSnapshot(**_previous_fields(previous), ok=False, error=str(exc)[:200])
+        return slot.usage
+    finally:
+        slot.last_usage_check = time.monotonic()
+        if started_tmp:
+            with contextlib.suppress(Exception):
+                await pool.hibernate_slot(account_id)
+
+
+async def refresh_due_usage(
+    pool: MultiAccountWorkerPool,
+    *,
+    interval_s: float = USAGE_REFRESH_INTERVAL_S,
+    force: bool = False,
+) -> list[str]:
+    """Refresh usage only for accounts whose browser worker is currently running."""
+    now = time.monotonic()
+    refreshed: list[str] = []
+    for aid, slot in list(pool.slots.items()):
+        if slot.cdp_client is None or slot.hibernated:
+            continue
+        if not force and (now - slot.last_usage_check) < interval_s:
+            continue
+        await refresh_usage(pool, aid, wake_if_hibernated=False)
+        refreshed.append(aid)
+    return refreshed
+
+
+async def refresh_all_usage(
+    pool: MultiAccountWorkerPool,
+    *,
+    wake_if_hibernated: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Refresh every configured account (used when user opens the account list)."""
+    ids = list(pool.slots.keys())
+    results: dict[str, dict[str, Any]] = {}
+    for aid in ids:
+        snap = await refresh_usage(pool, aid, wake_if_hibernated=wake_if_hibernated)
+        results[aid] = snap.to_dict()
+    return results

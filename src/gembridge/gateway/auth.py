@@ -1,0 +1,480 @@
+"""Constant-time capability key auth and minimal OAuth 2.1 DCR compatibility."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import html
+import json
+import secrets
+import time
+from dataclasses import dataclass, field
+from urllib.parse import parse_qs, unquote_plus, urlencode, urlparse
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+
+def generate_capability_key() -> str:
+    """Generate a URL-safe 192-bit capability key."""
+    return secrets.token_urlsafe(24)
+
+
+def constant_time_eq(provided: str | None, expected: str | None) -> bool:
+    """Compare two secrets in constant time."""
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+@dataclass
+class OAuthClient:
+    client_id: str
+    client_secret: str | None
+    redirect_uris: list[str]
+    client_name: str = "MCP Client"
+    grant_types: list[str] = field(default_factory=lambda: ["authorization_code", "refresh_token"])
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class OAuthAuthCode:
+    code: str
+    client_id: str
+    redirect_uri: str
+    scope: str
+    code_challenge: str | None
+    code_challenge_method: str | None
+    expires_at: float
+
+
+@dataclass
+class OAuthTokenRecord:
+    access_token: str
+    refresh_token: str
+    client_id: str
+    scope: str
+    expires_at: float
+
+
+class CapabilityAuth:
+    """Manages hub/worker capability keys, peer pairing code, and OAuth 2.1 DCR tokens."""
+
+    def __init__(
+        self,
+        *,
+        hub_key: str | None = None,
+        worker_keys: dict[str, str] | None = None,
+        pairing_code: str | None = None,
+        auto_approve_oauth: bool = False,
+    ) -> None:
+        self.hub_key: str = hub_key or generate_capability_key()
+        self.worker_keys: dict[str, str] = dict(worker_keys or {})
+        self.pairing_code: str | None = pairing_code
+        self.auto_approve_oauth = auto_approve_oauth
+        self.clients: dict[str, OAuthClient] = {}
+        self.auth_codes: dict[str, OAuthAuthCode] = {}
+        self.tokens: dict[str, OAuthTokenRecord] = {}
+        self.refresh_tokens: dict[str, OAuthTokenRecord] = {}
+
+    def ensure_worker_key(self, slot: str) -> str:
+        if slot not in self.worker_keys:
+            self.worker_keys[slot] = generate_capability_key()
+        return self.worker_keys[slot]
+
+    def _extract_bearer(self, authorization: str | None) -> str | None:
+        if not authorization:
+            return None
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+        return None
+
+    def _validate_oauth_token(self, token: str | None) -> bool:
+        if not token:
+            return False
+        now = time.time()
+        for stored_token, rec in list(self.tokens.items()):
+            if rec.expires_at < now:
+                self.tokens.pop(stored_token, None)
+                continue
+            if constant_time_eq(token, stored_token):
+                return True
+        return False
+
+    def validate_hub(
+        self,
+        path_key: str | None,
+        *,
+        query_token: str | None = None,
+        authorization: str | None = None,
+    ) -> bool:
+        bearer = self._extract_bearer(authorization)
+        for candidate in (path_key, query_token, bearer):
+            if constant_time_eq(candidate, self.hub_key):
+                return True
+        return self._validate_oauth_token(bearer or query_token)
+
+    def validate_worker(
+        self,
+        slot: str,
+        path_key: str | None,
+        *,
+        query_token: str | None = None,
+        authorization: str | None = None,
+    ) -> bool:
+        expected = self.worker_keys.get(slot)
+        bearer = self._extract_bearer(authorization)
+        for candidate in (path_key, query_token, bearer):
+            if expected and constant_time_eq(candidate, expected):
+                return True
+            # Also allow hub key to reach worker endpoints
+            if constant_time_eq(candidate, self.hub_key):
+                return True
+        return self._validate_oauth_token(bearer or query_token)
+
+    def validate_approval_key(self, provided: str | None) -> bool:
+        """OAuth consent gate: only someone holding the hub key may approve a new client."""
+        return constant_time_eq(provided, self.hub_key)
+
+    def validate_peer(
+        self,
+        provided_code: str | None,
+        *,
+        authorization: str | None = None,
+    ) -> bool:
+        if self.pairing_code and constant_time_eq(provided_code, self.pairing_code):
+            return True
+        bearer = self._extract_bearer(authorization)
+        return constant_time_eq(bearer, self.hub_key)
+
+    def register_client(
+        self,
+        *,
+        redirect_uris: list[str],
+        client_name: str = "MCP Client",
+        grant_types: list[str] | None = None,
+    ) -> OAuthClient:
+        cleaned = [uri for uri in redirect_uris if _is_valid_redirect_uri(uri)]
+        if not cleaned:
+            raise ValueError("At least one valid http(s) redirect_uri is required.")
+        client = OAuthClient(
+            client_id=f"gb_{secrets.token_urlsafe(12)}",
+            client_secret=secrets.token_urlsafe(24),
+            redirect_uris=cleaned,
+            client_name=client_name,
+            grant_types=list(grant_types or ["authorization_code", "refresh_token"]),
+        )
+        self.clients[client.client_id] = client
+        return client
+
+    def issue_auth_code(
+        self,
+        *,
+        client_id: str,
+        redirect_uri: str,
+        scope: str = "mcp",
+        code_challenge: str | None = None,
+        code_challenge_method: str | None = None,
+    ) -> OAuthAuthCode:
+        client = self.clients.get(client_id)
+        if client is None:
+            raise ValueError("Unknown client_id.")
+        if redirect_uri not in client.redirect_uris:
+            raise ValueError("redirect_uri is not registered for this client.")
+        code = secrets.token_urlsafe(24)
+        rec = OAuthAuthCode(
+            code=code,
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            scope=scope,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method or ("S256" if code_challenge else None),
+            expires_at=time.time() + 300.0,
+        )
+        self.auth_codes[code] = rec
+        return rec
+
+    def _mint_tokens(self, client_id: str, scope: str) -> OAuthTokenRecord:
+        access = f"gb_at_{secrets.token_urlsafe(24)}"
+        refresh = f"gb_rt_{secrets.token_urlsafe(24)}"
+        rec = OAuthTokenRecord(
+            access_token=access,
+            refresh_token=refresh,
+            client_id=client_id,
+            scope=scope,
+            expires_at=time.time() + 3600.0,
+        )
+        self.tokens[access] = rec
+        self.refresh_tokens[refresh] = rec
+        return rec
+
+    def exchange_code(
+        self,
+        *,
+        code: str,
+        client_id: str,
+        redirect_uri: str,
+        code_verifier: str | None = None,
+        client_authenticated: bool = False,
+    ) -> OAuthTokenRecord:
+        rec = self.auth_codes.pop(code, None)
+        if rec is None or rec.expires_at < time.time():
+            raise ValueError("Invalid or expired authorization code.")
+        if not client_authenticated and not rec.code_challenge:
+            raise ValueError("PKCE or client authentication is required.")
+        if not constant_time_eq(rec.client_id, client_id) or rec.redirect_uri != redirect_uri:
+            raise ValueError("Authorization code client/redirect mismatch.")
+        if rec.code_challenge:
+            if not code_verifier:
+                raise ValueError("PKCE code_verifier is required.")
+            if rec.code_challenge_method == "S256":
+                digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+                computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+            elif rec.code_challenge_method == "plain":
+                computed = code_verifier
+            else:
+                raise ValueError(f"Unsupported PKCE method: {rec.code_challenge_method}")
+            if not constant_time_eq(computed, rec.code_challenge):
+                raise ValueError("PKCE verification failed.")
+        return self._mint_tokens(rec.client_id, rec.scope)
+
+    def refresh_access_token(self, refresh_token: str) -> OAuthTokenRecord:
+        old = self.refresh_tokens.pop(refresh_token, None)
+        if old is None:
+            raise ValueError("Invalid refresh_token.")
+        self.tokens.pop(old.access_token, None)
+        return self._mint_tokens(old.client_id, old.scope)
+
+
+def _is_valid_redirect_uri(uri: str) -> bool:
+    parsed = urlparse(uri)
+    return parsed.scheme in ("https", "http") and bool(parsed.netloc)
+
+
+def _issuer_from_request(request: Request) -> str:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}".rstrip("/")
+
+
+issuer_from_request = _issuer_from_request
+
+
+def _extract_client_credentials(
+    request: Request,
+    form: dict[str, str],
+) -> tuple[str, str | None, bool]:
+    """Return (client_id, client_secret, used_basic) from client_secret_basic or POST body."""
+    header = request.headers.get("authorization") or ""
+    if header.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(header[6:].strip(), validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("Malformed Basic Authorization header.") from exc
+        cid_raw, sep, secret_raw = decoded.partition(":")
+        if not sep:
+            raise ValueError("Malformed Basic Authorization header.")
+        cid, secret = unquote_plus(cid_raw), unquote_plus(secret_raw)
+        form_cid = form.get("client_id")
+        if form_cid and form_cid != cid:
+            raise ValueError("client_id mismatch between Basic header and request body.")
+        return cid, secret, True
+    return form.get("client_id", ""), form.get("client_secret") or None, False
+
+
+async def _parse_form_or_json(request: Request) -> dict[str, str]:
+    raw = await request.body()
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        data = json.loads(raw.decode("utf-8") or "{}")
+        return {str(k): str(v) for k, v in data.items()}
+    parsed = parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+    return {k: vals[0] for k, vals in parsed.items() if vals}
+
+
+def create_oauth_router(auth: CapabilityAuth) -> APIRouter:
+    """Create FastAPI router with RFC 9728 / RFC 8414 / DCR OAuth 2.1 endpoints."""
+    router = APIRouter()
+
+    @router.get("/.well-known/oauth-protected-resource")
+    @router.get("/.well-known/oauth-protected-resource/{resource_path:path}")
+    async def protected_resource_metadata(request: Request, resource_path: str = "") -> JSONResponse:
+        issuer = _issuer_from_request(request)
+        resource = f"{issuer}/{resource_path.lstrip('/')}" if resource_path else issuer
+        return JSONResponse(
+            {
+                "resource": resource,
+                "authorization_servers": [issuer],
+                "bearer_methods_supported": ["header", "query"],
+                "scopes_supported": ["mcp"],
+            }
+        )
+
+    @router.get("/.well-known/oauth-authorization-server")
+    async def authorization_server_metadata(request: Request) -> JSONResponse:
+        issuer = _issuer_from_request(request)
+        return JSONResponse(
+            {
+                "issuer": issuer,
+                "authorization_endpoint": f"{issuer}/authorize",
+                "token_endpoint": f"{issuer}/token",
+                "registration_endpoint": f"{issuer}/register",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256", "plain"],
+                "token_endpoint_auth_methods_supported": [
+                    "none",
+                    "client_secret_post",
+                    "client_secret_basic",
+                ],
+                "scopes_supported": ["mcp"],
+            }
+        )
+
+    @router.post("/register")
+    async def register_client(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            client = auth.register_client(
+                redirect_uris=list(body.get("redirect_uris") or []),
+                client_name=str(body.get("client_name") or "MCP Client"),
+                grant_types=list(body.get("grant_types") or ["authorization_code", "refresh_token"]),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(
+            {
+                "client_id": client.client_id,
+                "client_secret": client.client_secret,
+                "client_name": client.client_name,
+                "redirect_uris": client.redirect_uris,
+                "grant_types": client.grant_types,
+                "response_types": ["code"],
+            },
+            status_code=201,
+        )
+
+    @router.get("/authorize", response_model=None)
+    async def authorize_get(
+        client_id: str,
+        redirect_uri: str,
+        state: str = "",
+        scope: str = "mcp",
+        code_challenge: str | None = None,
+        code_challenge_method: str | None = None,
+    ) -> RedirectResponse | HTMLResponse:
+        if auth.auto_approve_oauth:
+            try:
+                code_rec = auth.issue_auth_code(
+                    client_id=client_id,
+                    redirect_uri=redirect_uri,
+                    scope=scope,
+                    code_challenge=code_challenge,
+                    code_challenge_method=code_challenge_method,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            params = {"code": code_rec.code}
+            if state:
+                params["state"] = state
+            sep = "&" if "?" in redirect_uri else "?"
+            return RedirectResponse(f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
+
+        client = auth.clients.get(client_id)
+        if client is None or redirect_uri not in client.redirect_uris:
+            raise HTTPException(status_code=400, detail="Invalid client_id or redirect_uri.")
+
+        esc = html.escape
+        page = (
+            "<!doctype html><html lang='zh'><meta charset='utf-8'>"
+            "<title>GemBridge OAuth 授权</title>"
+            "<body style='font-family:sans-serif;max-width:420px;margin:60px auto;padding:20px'>"
+            f"<h2>授权 {esc(client.client_name)} 连接 GemBridge</h2>"
+            f"<p>回调地址：{esc(redirect_uri)}</p>"
+            "<form method='post' action='/authorize'>"
+            "<p>请输入授权口令（GemBridge Hub 密钥，即控制台 Hub 地址末尾的那串字符）：</p>"
+            "<p><input type='password' name='access_key' autocomplete='off' required "
+            "style='width:100%;padding:8px'></p>"
+            f"<input type='hidden' name='client_id' value='{esc(client_id)}'>"
+            f"<input type='hidden' name='redirect_uri' value='{esc(redirect_uri)}'>"
+            f"<input type='hidden' name='state' value='{esc(state)}'>"
+            f"<input type='hidden' name='scope' value='{esc(scope)}'>"
+            f"<input type='hidden' name='code_challenge' value='{esc(code_challenge or '')}'>"
+            f"<input type='hidden' name='code_challenge_method' value='{esc(code_challenge_method or '')}'>"
+            "<button type='submit' style='padding:10px 20px;font-size:15px'>同意授权</button>"
+            "</form></body></html>"
+        )
+        return HTMLResponse(page)
+
+    @router.post("/authorize")
+    async def authorize_post(request: Request) -> RedirectResponse:
+        form = await _parse_form_or_json(request)
+        if not auth.auto_approve_oauth and not auth.validate_approval_key(form.get("access_key")):
+            raise HTTPException(status_code=403, detail="授权口令不正确，已拒绝授权。")
+        try:
+            code_rec = auth.issue_auth_code(
+                client_id=form.get("client_id", ""),
+                redirect_uri=form.get("redirect_uri", ""),
+                scope=form.get("scope") or "mcp",
+                code_challenge=form.get("code_challenge") or None,
+                code_challenge_method=form.get("code_challenge_method") or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        params = {"code": code_rec.code}
+        if form.get("state"):
+            params["state"] = form["state"]
+        redirect_uri = form["redirect_uri"]
+        sep = "&" if "?" in redirect_uri else "?"
+        return RedirectResponse(f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
+
+    @router.post("/token")
+    async def token_endpoint(request: Request) -> JSONResponse:
+        form = await _parse_form_or_json(request)
+        grant_type = form.get("grant_type", "")
+        invalid_client = JSONResponse(
+            {"error": "invalid_client", "error_description": "Client authentication failed."},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Basic realm="gembridge"'},
+        )
+        try:
+            client_id, client_secret, _ = _extract_client_credentials(request, form)
+        except ValueError:
+            return invalid_client
+        registered = auth.clients.get(client_id)
+        client_authenticated = False
+        if client_secret is not None:
+            if registered is None or not constant_time_eq(client_secret, registered.client_secret):
+                return invalid_client
+            client_authenticated = True
+        try:
+            if grant_type == "authorization_code":
+                tok = auth.exchange_code(
+                    code=form.get("code", ""),
+                    client_id=client_id,
+                    redirect_uri=form.get("redirect_uri", ""),
+                    code_verifier=form.get("code_verifier") or None,
+                    client_authenticated=client_authenticated,
+                )
+            elif grant_type == "refresh_token":
+                tok = auth.refresh_access_token(form.get("refresh_token", ""))
+            else:
+                raise ValueError(f"Unsupported grant_type: {grant_type!r}")
+        except ValueError as exc:
+            return JSONResponse(
+                {"error": "invalid_grant", "error_description": str(exc)},
+                status_code=400,
+            )
+        return JSONResponse(
+            {
+                "access_token": tok.access_token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": tok.refresh_token,
+                "scope": tok.scope,
+            }
+        )
+
+    return router
