@@ -16,6 +16,66 @@ from gembridge.browser.usage import (
 from gembridge.core.models import TaskCapsule
 
 USAGE_REFRESH_INTERVAL_S = 300.0
+USAGE_STALE_MAX_S = 600.0
+
+
+def slot_reserve_percent(slot: WorkerSlotState) -> int:
+    """Return configured per-account quota reserve floor (0..99, 0 = disabled)."""
+    raw = getattr(slot.config, "reserve_percent", 0) or 0
+    return max(0, min(99, int(raw)))
+
+
+def slot_quota_block_reason(
+    slot: WorkerSlotState,
+    *,
+    now_ts: float | None = None,
+    stale_max_s: float = USAGE_STALE_MAX_S,
+) -> str | None:
+    """Return a non-empty reason string when quota exhaustion or reserve protection blocks dispatch."""
+    reserve = slot_reserve_percent(slot)
+    usage = slot.usage
+    if usage is not None:
+        if is_usage_exhausted(usage.current_usage):
+            return "current usage exhausted (100%)"
+        if is_usage_exhausted(usage.weekly_limit):
+            return "weekly limit exhausted (100%)"
+    if reserve <= 0:
+        return None
+
+    # Fail-closed when reserve protection is enabled!
+    if usage is None or not usage.ok or usage.fetched_at is None:
+        detail = f": {usage.error}" if (usage is not None and usage.error) else ""
+        return f"reserve {reserve}% active, usage unavailable{detail}"
+    current_ts = float(now_ts) if now_ts is not None else time.time()
+    age_s = current_ts - float(usage.fetched_at)
+    if age_s > max(60.0, float(stale_max_s)):
+        return f"reserve {reserve}% active, usage data stale ({int(age_s)}s old)"
+
+    cur_pct = usage_used_percent(usage.current_usage)
+    wk_pct = usage_used_percent(usage.weekly_limit)
+    if cur_pct is None and wk_pct is None:
+        return f"reserve {reserve}% active, usage percent unreadable"
+
+    max_used = 100.0 - float(reserve)
+    if cur_pct is not None and cur_pct >= max_used:
+        return f"current usage {cur_pct:.0f}% >= cap {max_used:.0f}% (reserve {reserve}%)"
+    if wk_pct is not None and wk_pct >= max_used:
+        return f"weekly limit {wk_pct:.0f}% >= cap {max_used:.0f}% (reserve {reserve}%)"
+    return None
+
+
+def account_usage_needs_refresh(
+    slot: WorkerSlotState,
+    *,
+    max_age_s: float = USAGE_REFRESH_INTERVAL_S,
+    now_ts: float | None = None,
+) -> bool:
+    """Return True when cached usage is missing, errored, or older than max_age_s."""
+    usage = slot.usage
+    if usage is None or not usage.ok or usage.fetched_at is None:
+        return True
+    current_ts = float(now_ts) if now_ts is not None else time.time()
+    return (current_ts - float(usage.fetched_at)) >= max(30.0, float(max_age_s))
 
 
 def slot_is_connected(slot: WorkerSlotState) -> bool:
@@ -23,12 +83,11 @@ def slot_is_connected(slot: WorkerSlotState) -> bool:
     return slot.config.enabled and not slot.paused and not slot.needs_human
 
 
-def slot_is_usable(slot: WorkerSlotState) -> bool:
-    """Dispatch-usable = connected AND current usage not exhausted."""
+def slot_is_usable(slot: WorkerSlotState, *, now_ts: float | None = None) -> bool:
+    """Dispatch-usable = connected AND not blocked by exhaustion or quota reserve floor."""
     if not slot_is_connected(slot):
         return False
-    current = slot.usage.current_usage if slot.usage is not None else None
-    return not is_usage_exhausted(current)
+    return slot_quota_block_reason(slot, now_ts=now_ts) is None
 
 
 def connected_account_count(pool: MultiAccountWorkerPool) -> int:
@@ -41,27 +100,34 @@ def usable_account_count(pool: MultiAccountWorkerPool) -> int:
     return connected_account_count(pool)
 
 
-def availability_status(pool: MultiAccountWorkerPool) -> tuple[bool, str]:
+def availability_status(pool: MultiAccountWorkerPool, *, now_ts: float | None = None) -> tuple[bool, str]:
     enabled = [s for s in pool.slots.values() if s.config.enabled]
     if not enabled:
         # No configured account quota to judge yet: keep legacy queueing behavior.
         return True, ""
-    if any(slot_is_usable(s) for s in enabled):
+    if any(slot_is_usable(s, now_ts=now_ts) for s in enabled):
         return True, ""
     paused = [s for s in enabled if s.paused]
-    exhausted = [
-        s
+    quota_blocked = [
+        (s.config.account_id, slot_quota_block_reason(s, now_ts=now_ts))
         for s in enabled
-        if s.usage is not None and is_usage_exhausted(s.usage.current_usage)
+        if not s.paused and not s.needs_human
     ]
-    if len(paused) + len(exhausted) >= len(enabled):
+    blocked_reasons = [f"{aid}: {r}" for aid, r in quota_blocked if r]
+    if blocked_reasons:
+        return False, "all usable Gemini accounts are exhausted or protected by quota reserve (" + "; ".join(blocked_reasons) + ")"
+    if len(paused) >= len(enabled):
         return False, "all Gemini accounts are paused or current usage is exhausted (100%)"
     return False, "no usable Gemini account (login or verification required)"
 
 
 def usage_ratio(slot: WorkerSlotState) -> float:
-    pct = usage_used_percent(slot.usage.current_usage if slot.usage else None)
-    return (pct / 100.0) if pct is not None else 0.0
+    if slot.usage is None:
+        return 0.0
+    cur_pct = usage_used_percent(slot.usage.current_usage)
+    wk_pct = usage_used_percent(slot.usage.weekly_limit)
+    vals = [p for p in (cur_pct, wk_pct) if p is not None]
+    return (max(vals) / 100.0) if vals else 0.0
 
 
 def plan_balanced_fanout(

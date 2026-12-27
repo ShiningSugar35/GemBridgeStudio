@@ -134,6 +134,7 @@ def _bootstrap_runtime(
         app_names=[cfg.app_name],
         unlock_single_project_session_limit=cfg.unlock_single_project_session_limit,
         max_concurrent_tabs_per_account=cfg.max_concurrent_tabs_per_account,
+        auto_delete_task_chats=cfg.auto_delete_task_chats,
     )
     for acct in cfg.accounts:
         pool.register_account(acct)

@@ -264,6 +264,7 @@ class AccountSlotConfig(BaseModel):
     custom_model_label: str | None = None
     enabled: bool = True
     needs_human: bool = False
+    reserve_percent: int = Field(default=0, ge=0, le=99)
     usage: dict[str, Any] | None = None
 
 
@@ -292,3 +293,4 @@ class AppConfig(BaseModel):
     custom_model_label: str | None = None
     unlock_single_project_session_limit: bool = False
     max_concurrent_tabs_per_account: int = Field(default=5, ge=1, le=10)
+    auto_delete_task_chats: bool = False

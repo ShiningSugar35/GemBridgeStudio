@@ -30,6 +30,24 @@ _DEEP_MODEL_HINTS = (
     "深度",
 )
 _ALNUM_CUSTOM_MODEL_RE = re.compile(r"^[A-Za-z0-9]+$")
+_GEMINI_CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+_GEMINI_CHAT_URL_RE = re.compile(
+    r"^https?://gemini\.google\.com/(?:u/\d+/)?app/([A-Za-z0-9_-]{6,64})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def is_valid_gemini_chat_id(chat_id: str | None) -> bool:
+    """Return True when chat_id matches Gemini's conversation ID token format."""
+    return bool(chat_id and _GEMINI_CHAT_ID_RE.fullmatch(str(chat_id).strip()))
+
+
+def extract_gemini_chat_id(url: str | None) -> str | None:
+    """Extract a conversation chat_id from https://gemini.google.com/app/<chat_id>."""
+    if not url:
+        return None
+    m = _GEMINI_CHAT_URL_RE.match(str(url).strip())
+    return m.group(1) if m else None
 
 
 @dataclass(slots=True)
@@ -434,13 +452,14 @@ class CDPClient:
             "  const TRIGGER_HINT_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|fast|deep|2\\.|3\\.|4\\.|模型|模式|推理|思考/i;"
             "  const BAD_LABELS = new Set(['upload', 'push_pin', 'edit', 'delete', 'share', 'more_vert', "
             "'mark_chat_unread', 'report', 'flag', 'content_copy', 'thumb_up', 'thumb_down', 'close', 'settings']);"
+            "  const MODEL_NAME_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|2\\.|3\\.|4\\./i;"
             "  const LABEL_HINT_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|fast|deep|2\\.|3\\.|4\\.|推理|快速|思考|高级|模型/i;"
             "  const IGNORE_BADGE_RE = /^(new|新|beta|preview|实验)$/i;"
             "  const extractLabel = (el) => {"
             "    const raw = (el.innerText || el.getAttribute?.('aria-label') || '').trim();"
             "    const lines = raw.split(/\\r?\\n/).map((s) => s.trim()).filter((s) => s && !IGNORE_BADGE_RE.test(s));"
             "    if (!lines.length) return '';"
-            "    return lines.find((ln) => LABEL_HINT_RE.test(ln)) || lines[0];"
+            "    return lines.find((ln) => MODEL_NAME_RE.test(ln)) || lines.find((ln) => LABEL_HINT_RE.test(ln)) || lines[0];"
             "  };"
             "  const isUploaderOrNav = (el) => {"
             "    const tid = (el.getAttribute?.('data-test-id') || '').toLowerCase();"
@@ -978,8 +997,54 @@ class CDPClient:
         )
         return bool(await self.evaluate_js(js, session_id=sid))
 
+    async def _fetch_usage_via_dedicated_tab(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
+        """Open a temporary background tab to /usage so active chat tabs stay untouched."""
+        tid = ""
+        try:
+            tid = await self.create_tab("https://gemini.google.com/usage")
+            if not tid:
+                return {"ok": False, "text": "", "reason": "failed_to_open_usage_tab"}
+            sid = await self.attach_to_target(tid)
+            deadline = time.monotonic() + max(2.0, float(timeout_s))
+            last_text = ""
+            while True:
+                state = await self.evaluate_js(
+                    "(() => ({"
+                    "  href: String(location.href || ''),"
+                    "  text: String(document.body ? (document.body.innerText || '') : '')"
+                    "}))()",
+                    session_id=sid,
+                )
+                if isinstance(state, dict):
+                    href = str(state.get("href") or "").lower()
+                    if "accounts.google.com" in href or "/signin" in href:
+                        return {"ok": False, "reason": "login_required", "text": ""}
+                    text = str(state.get("text") or "")
+                    last_text = text
+                    if re.search(r"(current\s*usage|weekly\s*limit|当前用量|每周限额|本周用量)", text, re.IGNORECASE) and "%" in text:
+                        return {
+                            "ok": True,
+                            "text": text[:4000],
+                            "found_settings": True,
+                            "found_item": True,
+                        }
+                if time.monotonic() >= deadline:
+                    return {
+                        "ok": bool(last_text),
+                        "text": last_text[:4000],
+                        "found_settings": True,
+                        "found_item": False,
+                    }
+                await asyncio.sleep(0.35)
+        finally:
+            if tid:
+                with contextlib.suppress(Exception):
+                    await self.close_tab(tid)
+
     async def fetch_usage_limits(self, *, session_id: str | None = None) -> dict[str, Any]:
-        """Silently open Settings > Usage limits on the current Gemini tab and return text."""
+        """Fetch Settings > Usage limits (uses a dedicated /usage tab on live CDP)."""
+        if self._handler is None and self._ws is not None:
+            return await self._fetch_usage_via_dedicated_tab()
         sid = self._effective_session(session_id)
         js = r"""
 (async () => {
@@ -1062,6 +1127,112 @@ class CDPClient:
     async def send_continue_prompt(self, text: str, *, session_id: str | None = None) -> bool:
         """Send a real continuation instruction into the current composer."""
         return await self.send_prompt_text(text, session_id=session_id)
+
+    async def get_current_url(self, *, session_id: str | None = None) -> str | None:
+        """Return the active location.href of the given CDP Page session."""
+        sid = self._effective_session(session_id)
+        val = await self.evaluate_js("String(location.href || '')", session_id=sid)
+        return str(val).strip() if isinstance(val, str) and val.strip() else None
+
+    async def delete_conversation(
+        self,
+        chat_id: str,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Delete ONE exact Gemini sidebar conversation by validated chat_id (whitelist-safe)."""
+        cid = str(chat_id or "").strip()
+        if not is_valid_gemini_chat_id(cid):
+            return {"deleted": False, "status": "invalid_chat_id", "chat_id": cid}
+
+        created_tid = ""
+        sid = session_id
+        try:
+            if sid is None and self._handler is None and self._ws is not None:
+                created_tid = await self.create_tab("https://gemini.google.com/app")
+                sid = await self.attach_to_target(created_tid)
+                await self.wait_for_page_ready(session_id=sid, timeout_s=15.0)
+                await asyncio.sleep(1.5)
+            else:
+                sid = self._effective_session(sid)
+
+            cid_json = json.dumps(cid, ensure_ascii=True)
+            js = (
+                "(async () => {"
+                "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+                f"  const chatId = {cid_json};"
+                "  const findLink = () => {"
+                "    const links = Array.from(document.querySelectorAll('bard-sidenav a[href*=\"/app/\"], nav a[href*=\"/app/\"], a[href*=\"/app/\"]'));"
+                "    return links.find((a) => {"
+                "      const h = (a.getAttribute('href') || '').split('?')[0].split('#')[0].replace(/\\/+$/, '');"
+                "      return h.endsWith('/app/' + chatId);"
+                "    }) || null;"
+                "  };"
+                "  let link = findLink();"
+                "  if (!link) {"
+                "    const openBtn = Array.from(document.querySelectorAll('button')).find((b) =>"
+                "      /open sidebar|展开边栏|打开边栏|main menu|主菜单/i.test(b.getAttribute('aria-label') || '')"
+                "    );"
+                "    if (openBtn && typeof openBtn.click === 'function') {"
+                "      openBtn.click();"
+                "      await sleep(700);"
+                "    }"
+                "    const dl = Date.now() + 3000;"
+                "    while (Date.now() < dl && !link) { await sleep(200); link = findLink(); }"
+                "  }"
+                "  if (!link) return { deleted: false, status: 'not_found', chat_id: chatId };"
+                "  const row = link.closest('[data-test-id*=\"conversation\"], .conversation-items-container, .conversation-list-item, li') || link.parentElement?.parentElement || link.parentElement;"
+                "  if (row && typeof row.dispatchEvent === 'function') {"
+                "    row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));"
+                "    row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));"
+                "    await sleep(150);"
+                "  }"
+                "  const moreSel = 'button[data-test-id*=\"actions\"], button[aria-label*=\"More options\" i], button[aria-label*=\"更多选项\"], button.conversation-actions-menu-button';"
+                "  const moreBtn = (row && row.querySelector(moreSel)) || (link.parentElement?.parentElement && link.parentElement.parentElement.querySelector(moreSel));"
+                "  if (!moreBtn || typeof moreBtn.click !== 'function') {"
+                "    return { deleted: false, status: 'more_button_not_found', chat_id: chatId };"
+                "  }"
+                "  moreBtn.click();"
+                "  await sleep(350);"
+                "  const menuItems = Array.from(document.querySelectorAll('[role=\"menuitem\"], gem-menu-item, .cdk-overlay-pane button, .mat-mdc-menu-item'));"
+                "  const delItem = menuItems.find((el) => {"
+                "    const tid = (el.getAttribute?.('data-test-id') || '').toLowerCase();"
+                "    const txt = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '')).trim();"
+                "    return tid.includes('delete') || /^(delete|删除|删除对话)$/i.test(txt.split(/\\r?\\n/)[0].trim());"
+                "  });"
+                "  if (!delItem || typeof delItem.click !== 'function') {"
+                "    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));"
+                "    return { deleted: false, status: 'delete_menu_item_not_found', chat_id: chatId };"
+                "  }"
+                "  delItem.click();"
+                "  await sleep(350);"
+                "  const dlgBtns = Array.from(document.querySelectorAll('[role=\"dialog\"] button, mat-dialog-container button, .cdk-overlay-pane button'));"
+                "  const confirmBtn = dlgBtns.find((b) => {"
+                "    const tid = (b.getAttribute?.('data-test-id') || '').toLowerCase();"
+                "    const txt = ((b.innerText || '') + ' ' + (b.getAttribute?.('aria-label') || '')).trim();"
+                "    if (/cancel|取消/i.test(txt)) return false;"
+                "    return tid.includes('confirm') || tid.includes('delete') || /^(delete|confirm|删除|确认删除|确定)$/i.test(txt);"
+                "  });"
+                "  if (!confirmBtn || typeof confirmBtn.click !== 'function') {"
+                "    return { deleted: false, status: 'confirm_button_not_found', chat_id: chatId };"
+                "  }"
+                "  confirmBtn.click();"
+                "  const vDl = Date.now() + 4000;"
+                "  while (Date.now() < vDl) {"
+                "    await sleep(200);"
+                "    if (!findLink()) return { deleted: true, status: 'deleted', chat_id: chatId };"
+                "  }"
+                "  return { deleted: false, status: 'still_present_after_confirm', chat_id: chatId };"
+                "})()"
+            )
+            res = await self.evaluate_js(js, session_id=sid)
+            if isinstance(res, dict):
+                return res
+            return {"deleted": False, "status": "unexpected_result", "chat_id": cid}
+        finally:
+            if created_tid:
+                with contextlib.suppress(Exception):
+                    await self.close_tab(created_tid)
 
     async def reload_page(self, *, session_id: str | None = None) -> None:
         sid = self._effective_session(session_id)

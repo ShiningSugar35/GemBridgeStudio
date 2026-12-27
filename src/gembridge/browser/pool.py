@@ -15,6 +15,8 @@ from gembridge.browser.auto_allow import install_auto_allow_via_cdp
 from gembridge.browser.cdp_client import (
     AccountCapabilities,
     CDPClient,
+    extract_gemini_chat_id,
+    is_valid_gemini_chat_id,
     wait_for_cdp_debugger_url,
 )
 from gembridge.browser.isolator import DesktopIsolator, IsolatedProcess
@@ -127,6 +129,7 @@ class MultiAccountWorkerPool:
         max_tab_tasks: int = 3,
         unlock_single_project_session_limit: bool = False,
         max_concurrent_tabs_per_account: int = 5,
+        auto_delete_task_chats: bool = False,
         storage_root: Path | str | None = None,
     ) -> None:
         self.storage_root: Path | None = Path(storage_root) if storage_root is not None else None
@@ -145,9 +148,96 @@ class MultiAccountWorkerPool:
         self.max_concurrent_tabs_per_account = max(
             1, min(10, int(max_concurrent_tabs_per_account))
         )
+        self.auto_delete_task_chats = bool(auto_delete_task_chats)
+        self.on_chat_recorded: Callable[[str, str, str], None] | None = None
         self._background_visible = False
         self.running_task_provider: Callable[[], list[Any]] | None = None
         self.slots: dict[str, WorkerSlotState] = {}
+
+    async def capture_tab_chat_id(
+        self,
+        slot: WorkerSlotState,
+        tab: TabSession,
+    ) -> str | None:
+        """Read current /app/<chat_id> from tab and notify whitelist registry if present."""
+        client = slot.cdp_client
+        if client is None or slot.hibernated:
+            return None
+        chat_id: str | None = None
+        get_url = getattr(client, "get_current_url", None)
+        if callable(get_url):
+            with contextlib.suppress(Exception):
+                cur_url = await get_url(session_id=tab.session_id)
+                if cur_url:
+                    tab.chat_url = str(cur_url)
+                    chat_id = extract_gemini_chat_id(cur_url)
+        if not chat_id:
+            chat_id = extract_gemini_chat_id(tab.chat_url)
+        if chat_id and tab.task_id and callable(self.on_chat_recorded):
+            with contextlib.suppress(Exception):
+                self.on_chat_recorded(slot.config.account_id, tab.task_id, chat_id)
+        return chat_id
+
+    async def delete_recorded_chats(
+        self,
+        account_id: str,
+        chat_ids: list[str],
+        *,
+        on_deleted: Callable[[str, str], None] | None = None,
+        wake_if_hibernated: bool = True,
+    ) -> dict[str, Any]:
+        """Delete ONLY caller-supplied whitelisted Gemini chat_ids on the given account."""
+        slot = self.slots.get(account_id)
+        if slot is None:
+            return {"deleted": [], "not_found": [], "errors": [{"error": "unknown_account"}]}
+        valid_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in chat_ids:
+            cid = str(raw or "").strip()
+            if cid and is_valid_gemini_chat_id(cid) and cid not in seen:
+                seen.add(cid)
+                valid_ids.append(cid)
+        if not valid_ids:
+            return {"deleted": [], "not_found": [], "errors": []}
+
+        started_tmp = False
+        deleted: list[str] = []
+        not_found: list[str] = []
+        errors: list[dict[str, str]] = []
+        try:
+            if slot.cdp_client is None or slot.hibernated:
+                if not wake_if_hibernated:
+                    return {
+                        "deleted": [],
+                        "not_found": [],
+                        "errors": [{"error": "account_hibernated"}],
+                    }
+                await self.ensure_started(account_id, visible=False)
+                started_tmp = True
+            assert slot.cdp_client is not None
+            async with slot.ui_lock:
+                for cid in valid_ids:
+                    try:
+                        res = await slot.cdp_client.delete_conversation(cid)
+                        if res.get("deleted"):
+                            deleted.append(cid)
+                            if callable(on_deleted):
+                                with contextlib.suppress(Exception):
+                                    on_deleted(account_id, cid)
+                        elif res.get("status") == "not_found":
+                            not_found.append(cid)
+                            if callable(on_deleted):
+                                with contextlib.suppress(Exception):
+                                    on_deleted(account_id, cid)
+                        else:
+                            errors.append({"chat_id": cid, "status": str(res.get("status") or "failed")})
+                    except Exception as exc:  # noqa: BLE001 - continue remaining whitelist deletions
+                        errors.append({"chat_id": cid, "status": str(exc)[:160]})
+            return {"deleted": deleted, "not_found": not_found, "errors": errors}
+        finally:
+            if started_tmp:
+                with contextlib.suppress(Exception):
+                    await self.hibernate_slot(account_id)
 
     def set_session_limit_policy(
         self, *, unlocked: bool, max_tabs: int | None = None
@@ -482,6 +572,7 @@ class MultiAccountWorkerPool:
         if tab is None:
             return False
         key = tab.tab_key or self.tab_key_for(project_id, task_id)
+        await self.capture_tab_chat_id(slot, tab)
         slot.tabs.pop(key, None)
         with contextlib.suppress(Exception):
             targets = await slot.cdp_client.list_targets()
@@ -728,6 +819,7 @@ class MultiAccountWorkerPool:
             # Open replacement tab BEFORE closing old tab so Chrome never drops its last tab.
             new_tid = await slot.cdp_client.create_tab(chat_url)
             if old_tab is not None:
+                await self.capture_tab_chat_id(slot, old_tab)
                 slot.tabs.pop(key, None)
                 with contextlib.suppress(Exception):
                     await slot.cdp_client.close_tab(old_tab.target_id)

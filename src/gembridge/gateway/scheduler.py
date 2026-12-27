@@ -129,8 +129,23 @@ class BackgroundMissionScheduler:
 
     def _schedule_tab_gc(self, account_id: str, project_id: str, task_id: str) -> None:
         async def _gc_and_wake() -> None:
+            captured: str | None = None
+            slot = self.worker_pool.slots.get(account_id)
+            if slot is not None:
+                tab = self.worker_pool.get_tab_for_task(account_id, project_id, task_id)
+                if tab is not None:
+                    with contextlib.suppress(Exception):
+                        captured = await self.worker_pool.capture_tab_chat_id(slot, tab)
             with contextlib.suppress(Exception):
                 await self.worker_pool.close_task_tab(account_id, project_id, task_id)
+            if self.worker_pool.auto_delete_task_chats and captured:
+                with contextlib.suppress(Exception):
+                    await self.worker_pool.delete_recorded_chats(
+                        account_id,
+                        [captured],
+                        on_deleted=self.hub.task_store.mark_chat_deleted,
+                        wake_if_hibernated=False,
+                    )
             self.notify()
 
         asyncio.create_task(_gc_and_wake(), name=f"gembridge-tab-gc-{task_id}")
@@ -192,7 +207,23 @@ class BackgroundMissionScheduler:
         if not pending:
             return []
 
-        from gembridge.browser.usage_ops import plan_balanced_fanout, slot_is_usable
+        from gembridge.browser.usage_ops import (
+            account_usage_needs_refresh,
+            plan_balanced_fanout,
+            refresh_usage,
+            slot_is_connected,
+            slot_is_usable,
+            slot_reserve_percent,
+        )
+
+        # For accounts enforcing a quota reserve floor, refresh missing/stale usage first
+        # (uses a dedicated /usage tab so active conversations stay undisturbed).
+        for aid, slot in list(self.worker_pool.slots.items()):
+            if not slot_is_connected(slot) or slot_reserve_percent(slot) <= 0:
+                continue
+            if account_usage_needs_refresh(slot):
+                with contextlib.suppress(Exception):
+                    await refresh_usage(self.worker_pool, aid, wake_if_hibernated=True)
 
         eligible_ids = {
             s.config.account_id for s in self.worker_pool.slots.values() if slot_is_usable(s)
@@ -351,6 +382,9 @@ class BackgroundMissionScheduler:
 
             tab = self.worker_pool.get_tab_for_task(account_id, mission.project_id, tid)
             session_id = tab.session_id if tab is not None else None
+            if tab is not None:
+                with contextlib.suppress(Exception):
+                    await self.worker_pool.capture_tab_chat_id(slot, tab)
             try:
                 updated = await self.supervisor.step_mission(
                     mission.mission_id,
@@ -406,8 +440,19 @@ class BackgroundMissionScheduler:
                     continue
                 cap = self.hub.task_store.get_task(tab.task_id)
                 if cap is None or cap.status in ("completed", "failed", "cancelled"):
+                    captured: str | None = None
+                    with contextlib.suppress(Exception):
+                        captured = await self.worker_pool.capture_tab_chat_id(slot, tab)
                     with contextlib.suppress(Exception):
                         await self.worker_pool.close_task_tab(aid, tab.project_id, tab.task_id)
+                    if self.worker_pool.auto_delete_task_chats and captured:
+                        with contextlib.suppress(Exception):
+                            await self.worker_pool.delete_recorded_chats(
+                                aid,
+                                [captured],
+                                on_deleted=self.hub.task_store.mark_chat_deleted,
+                                wake_if_hibernated=False,
+                            )
 
     async def run_once(
         self, *, force_supervise: bool = False, force_hibernate: bool = False

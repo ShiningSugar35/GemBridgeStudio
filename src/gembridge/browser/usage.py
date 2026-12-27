@@ -62,25 +62,34 @@ def is_usage_exhausted(text: str | None) -> bool:
     return used is not None and used >= 100.0
 
 
+_NOISE_LINES = frozenset({"info", "help", "error", "warning", "chevron_right", "open_in_new"})
+
+
 def _extract_block(lines: list[str], label_re: re.Pattern[str]) -> str | None:
     for idx, line in enumerate(lines):
         if not label_re.search(line):
             continue
         pieces: list[str] = []
+        reset_note: str | None = None
         rest = label_re.sub("", line).strip(" :：-\t")
-        if rest:
+        if rest and rest.lower() not in _NOISE_LINES:
             pieces.append(rest)
-        for nxt in lines[idx + 1 : idx + 4]:
+        for nxt in lines[idx + 1 : idx + 5]:
             candidate = nxt.strip()
-            if not candidate:
+            if not candidate or candidate.lower() in _NOISE_LINES:
                 continue
             if _CURRENT_RE.search(candidate) or _WEEKLY_RE.search(candidate):
                 break
-            if len(pieces) >= 2:
+            if _RESET_RE.search(candidate) and not _PCT_RE.search(candidate):
+                if reset_note is None:
+                    reset_note = candidate
+                continue
+            if len(pieces) < 2:
+                pieces.append(candidate)
+            if _PCT_RE.search(" ".join(pieces)) and reset_note is not None:
                 break
-            pieces.append(candidate)
-            if _PCT_RE.search(" ".join(pieces)):
-                break
+        if reset_note is not None and not _PCT_RE.search(reset_note):
+            pieces.append(reset_note)
         value = " ".join(pieces).strip()
         if value:
             return re.sub(r"\s+", " ", value)[:180]
@@ -101,10 +110,11 @@ def parse_usage_text(text: str) -> dict[str, str | None]:
 def build_usage_snapshot(text: str, *, now: float | None = None) -> UsageSnapshot:
     parsed = parse_usage_text(text)
     ok = bool(parsed.get("current_usage") or parsed.get("weekly_limit"))
+    ts = float(now) if now is not None else time.time()
     return UsageSnapshot(
         current_usage=parsed.get("current_usage"),
         weekly_limit=parsed.get("weekly_limit"),
-        fetched_at=time.time() if ok else None,
+        fetched_at=ts if ok else None,
         ok=ok,
         error=None if ok else "Usage limits labels not found on the page.",
     )

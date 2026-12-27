@@ -39,7 +39,10 @@ from gembridge.browser.usage_ops import (
     availability_status,
     connected_account_count,
     refresh_all_usage,
+    refresh_usage,
     slot_is_connected,
+    slot_quota_block_reason,
+    slot_reserve_percent,
     usable_account_count,
 )
 from gembridge.core.models import (
@@ -80,6 +83,14 @@ class PermissionUpdateRequest(BaseModel):
 
 class SessionLimitUpdateRequest(BaseModel):
     unlocked: bool
+
+
+class TaskCleanupToggleRequest(BaseModel):
+    auto_delete_task_chats: bool
+
+
+class AccountQuotaReserveRequest(BaseModel):
+    reserve_percent: int = Field(ge=0, le=99)
 
 
 class AccountCreateRequest(BaseModel):
@@ -637,6 +648,9 @@ def attach_ui(
             wkey = hub.auth.ensure_worker_key(s.config.account_id)
             caps = s.capabilities
             email = s.config.email or (caps.account_email if caps else None)
+            reserve = slot_reserve_percent(s)
+            block_reason = slot_quota_block_reason(s)
+            pending_cleanup = len(hub.task_store.list_recorded_chats(s.config.account_id))
             out.append(
                 {
                     "account_id": s.config.account_id,
@@ -644,7 +658,12 @@ def attach_ui(
                     "label": s.config.label or s.config.account_id,
                     "email": email,
                     "usage": s.usage.to_dict() if s.usage is not None else None,
-                    "usable": slot_is_connected(s),
+                    "reserve_percent": reserve,
+                    "max_used_percent": 100 - reserve,
+                    "quota_blocked": bool(block_reason),
+                    "quota_block_reason": block_reason,
+                    "pending_cleanup_chats": pending_cleanup,
+                    "usable": slot_is_connected(s) and block_reason is None,
                     "paused": s.paused,
                     "active_projects": hub.task_store.running_project_count(s.config.account_id),
                     "active_tasks": counts.get(s.config.account_id, 0),
@@ -676,6 +695,7 @@ def attach_ui(
                 pool.unlock_single_project_session_limit
             ),
             "max_concurrent_tabs_per_account": int(pool.max_concurrent_tabs_per_account),
+            "auto_delete_task_chats": bool(pool.auto_delete_task_chats),
             "hub_url": f"{public_base}/mcp/hub/{hub.auth.hub_key}",
             "mcp_url": f"{public_base}/mcp",
             "direct_url": f"{public_base}/mcp/{hub.auth.hub_key}",
@@ -820,6 +840,17 @@ def attach_ui(
             "unlock_single_project_session_limit": runtime_cfg.unlock_single_project_session_limit,
             "max_concurrent_tabs_per_account": runtime_cfg.max_concurrent_tabs_per_account,
         }
+
+    @router.post("/api/config/task-cleanup")
+    async def api_set_task_cleanup(body: TaskCleanupToggleRequest) -> dict[str, Any]:
+        runtime_cfg.auto_delete_task_chats = bool(body.auto_delete_task_chats)
+        pool.auto_delete_task_chats = runtime_cfg.auto_delete_task_chats
+        _save_cfg()
+        hub.record_event(
+            "config/task_cleanup",
+            {"auto_delete_task_chats": runtime_cfg.auto_delete_task_chats},
+        )
+        return {"auto_delete_task_chats": runtime_cfg.auto_delete_task_chats}
 
     @router.get("/api/logs")
     async def api_logs(
@@ -1283,6 +1314,67 @@ def attach_ui(
         _persist_account_states()
         return {"accounts": _serialize_accounts(), "usable": usable_account_count(pool)}
 
+    @router.post("/api/accounts/{account_id}/quota-reserve")
+    async def api_set_account_quota_reserve(
+        account_id: str,
+        body: AccountQuotaReserveRequest,
+    ) -> dict[str, Any]:
+        slot = pool.slots.get(account_id)
+        if slot is None:
+            raise HTTPException(status_code=404, detail=f"Account not found: {account_id}")
+        slot.config.reserve_percent = int(body.reserve_percent)
+        _sync_account_cfg(slot.config)
+        if slot.config.reserve_percent > 0 and not slot.paused:
+            with contextlib.suppress(Exception):
+                await refresh_usage(pool, account_id, wake_if_hibernated=True)
+            _persist_account_states()
+        reason = slot_quota_block_reason(slot)
+        hub.record_event(
+            "account/quota_reserve",
+            {
+                "account_id": account_id,
+                "reserve_percent": slot.config.reserve_percent,
+                "quota_blocked": bool(reason),
+                "reason": reason,
+            },
+        )
+        sched = getattr(app.state, "scheduler", None)
+        if sched is not None:
+            sched.notify()
+        return {
+            "account_id": account_id,
+            "reserve_percent": slot.config.reserve_percent,
+            "max_used_percent": 100 - slot.config.reserve_percent,
+            "quota_blocked": bool(reason),
+            "quota_block_reason": reason,
+            "usage": slot.usage.to_dict() if slot.usage is not None else None,
+        }
+
+    @router.post("/api/accounts/{account_id}/cleanup-task-chats")
+    async def api_cleanup_account_task_chats(account_id: str) -> dict[str, Any]:
+        slot = pool.slots.get(account_id)
+        if slot is None:
+            raise HTTPException(status_code=404, detail=f"Account not found: {account_id}")
+        candidates = hub.task_store.list_recorded_chats(account_id)
+        if not candidates:
+            return {"account_id": account_id, "deleted": [], "not_found": [], "errors": []}
+        res = await pool.delete_recorded_chats(
+            account_id,
+            candidates,
+            on_deleted=hub.task_store.mark_chat_deleted,
+            wake_if_hibernated=True,
+        )
+        hub.record_event(
+            "account/task_chats_cleanup",
+            {
+                "account_id": account_id,
+                "deleted_count": len(res.get("deleted") or []),
+                "not_found_count": len(res.get("not_found") or []),
+                "error_count": len(res.get("errors") or []),
+            },
+        )
+        return {"account_id": account_id, **res}
+
     @router.post("/api/accounts")
     async def api_add_account(body: AccountCreateRequest) -> dict[str, Any]:
         if body.account_id:
@@ -1728,6 +1820,10 @@ def build_full_app(
     """Create the complete single-port GemBridge Studio FastAPI app with active lifespan."""
     res = resolver or BrowserEnvironmentResolver()
     pool = worker_pool or MultiAccountWorkerPool(resolver=res, app_names=[hub.server_name])
+    pool.on_chat_recorded = hub.task_store.record_task_chat
+    if config_store is not None:
+        with contextlib.suppress(Exception):
+            pool.auto_delete_task_chats = bool(config_store.load().auto_delete_task_chats)
     hub.dispatcher.availability_checker = lambda: availability_status(pool)
     pool.running_task_provider = hub.task_store.running_tasks
 
