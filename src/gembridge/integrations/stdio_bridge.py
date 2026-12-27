@@ -13,6 +13,8 @@ import httpx
 
 from gembridge import __version__
 
+MAX_HOST_WAIT_TIMEOUT_S = 600.0
+
 
 def _load_local_hub_fallback() -> tuple[str | None, str | None]:
     """Read persisted local ConfigStore URL and hub_key as a self-healing fallback."""
@@ -25,13 +27,14 @@ def _load_local_hub_fallback() -> tuple[str | None, str | None]:
     except Exception:  # noqa: BLE001 - fallback must never crash stdio bridge startup
         return None, None
 
+
 HOST_TOOLS: list[dict[str, Any]] = [
     {
         "name": "delegate_to_gemini",
         "description": (
             "Delegate a bounded coding, refactoring, or recon task to a Gemini Web worker "
-            "through GemBridge Studio. Returns a task_id/mission_id immediately so the host "
-            "agent spends zero tokens waiting."
+            "through GemBridge Studio. Defaults to execution_mode='chat' (Temporary Chat, "
+            "saves Google cloud microVM quota); pass 'task' only when cloud web research is required."
         ),
         "inputSchema": {
             "type": "object",
@@ -42,15 +45,27 @@ HOST_TOOLS: list[dict[str, Any]] = [
                 "project_id": {"type": "string", "default": "default"},
                 "context_files": {"type": "array", "items": {"type": "string"}},
                 "task_weight": {"type": "string", "enum": ["fast", "deep"], "default": "deep"},
+                "execution_mode": {
+                    "type": "string",
+                    "enum": ["chat", "task"],
+                    "default": "chat",
+                    "description": "Default 'chat' uses Temporary Chat to save cloud VM quota; use 'task' only for cloud web browsing/research.",
+                },
+                "expected_duration_s": {
+                    "type": "number",
+                    "minimum": 60,
+                    "maximum": 1800,
+                    "description": "Optional estimated task duration in seconds (60-1800) for adaptive supervision pacing.",
+                },
                 "max_turns": {"type": "integer", "minimum": 1, "maximum": 50, "default": 12},
                 "acceptance_command": {"type": "string"},
                 "scope_paths": {"type": "array", "items": {"type": "string"}},
                 "wait_timeout_s": {
                     "type": "number",
                     "minimum": 0,
-                    "maximum": 300,
+                    "maximum": 600,
                     "default": 0,
-                    "description": "If > 0, block locally with zero token cost up to wait_timeout_s seconds and return the receipt once completed.",
+                    "description": "If > 0, block locally with zero token cost up to wait_timeout_s (max 600s) and return the receipt once completed.",
                 },
             },
             "required": ["instructions"],
@@ -66,15 +81,17 @@ HOST_TOOLS: list[dict[str, Any]] = [
     {
         "name": "delegate_parallel_workers",
         "description": (
-            "Fan out multiple independent sub-tasks across distinct logged-in Gemini Web "
-            "worker accounts concurrently."
+            "Fan out multiple independent sub-tasks across logged-in Gemini Web "
+            "worker accounts (or up to 5 concurrent tabs on 1 account when unlocked)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_id": {"type": "string", "default": "default"},
                 "backend_id": {"type": "string"},
-                "wait_timeout_s": {"type": "number", "minimum": 0, "maximum": 300, "default": 0},
+                "execution_mode": {"type": "string", "enum": ["chat", "task"], "default": "chat"},
+                "expected_duration_s": {"type": "number", "minimum": 60, "maximum": 1800},
+                "wait_timeout_s": {"type": "number", "minimum": 0, "maximum": 600, "default": 0},
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
@@ -85,6 +102,8 @@ HOST_TOOLS: list[dict[str, Any]] = [
                             "instructions": {"type": "string"},
                             "context_files": {"type": "array", "items": {"type": "string"}},
                             "task_weight": {"type": "string", "enum": ["fast", "deep"]},
+                            "execution_mode": {"type": "string", "enum": ["chat", "task"]},
+                            "expected_duration_s": {"type": "number", "minimum": 60, "maximum": 1800},
                             "acceptance_command": {"type": "string"},
                             "scope_paths": {"type": "array", "items": {"type": "string"}},
                         },
@@ -174,8 +193,8 @@ HOST_TOOLS: list[dict[str, Any]] = [
     {
         "name": "wait_for_workers",
         "description": (
-            "Block locally with zero token cost until worker task state changes or timeout_s expires; "
-            "returns per-task status and <= 3 KB Ground-Truth receipt."
+            "Block locally with zero token cost (0ms event wake) until worker tasks finish "
+            "or timeout_s (default 120s, max 600s) expires; returns <= 3 KB Ground-Truth receipts."
         ),
         "inputSchema": {
             "type": "object",
@@ -185,7 +204,7 @@ HOST_TOOLS: list[dict[str, Any]] = [
                     "minItems": 1,
                     "items": {"type": "string"},
                 },
-                "timeout_s": {"type": "number", "minimum": 1, "maximum": 300, "default": 120},
+                "timeout_s": {"type": "number", "minimum": 1, "maximum": 600, "default": 120},
             },
             "required": ["task_ids"],
         },
@@ -314,7 +333,7 @@ class StdioHubBridge:
         ids = [str(x) for x in task_ids if str(x).strip()]
         if not ids:
             raise ValueError("task_ids must be non-empty.")
-        ts = min(300.0, max(0.0, float(timeout_s)))
+        ts = min(MAX_HOST_WAIT_TIMEOUT_S, max(0.0, float(timeout_s)))
         http_timeout = max(float(self.timeout_s), ts + 15.0)
 
         async def _op_wait() -> dict[str, Any]:
@@ -344,7 +363,7 @@ class StdioHubBridge:
                 tid_val = res.get("task_id") or res.get("mission_id")
                 if tid_val:
                     wait_res = await self._wait_workers(
-                        [str(tid_val)], min(300.0, wait_timeout_s)
+                        [str(tid_val)], min(MAX_HOST_WAIT_TIMEOUT_S, wait_timeout_s)
                     )
                     merged = dict(res)
                     merged["wait"] = wait_res
@@ -357,12 +376,17 @@ class StdioHubBridge:
         if name == "delegate_parallel_workers":
             project_id = str(args.get("project_id") or "default")
             backend_id = args.get("backend_id")
+            default_mode = args.get("execution_mode", "chat")
+            default_dur = args.get("expected_duration_s")
             wait_timeout_s = float(args.get("wait_timeout_s", 0) or 0)
             results = []
             task_ids: list[str] = []
             for item in args.get("tasks") or []:
                 sub_args = dict(item)
                 sub_args.setdefault("project_id", project_id)
+                sub_args.setdefault("execution_mode", default_mode)
+                if default_dur is not None and "expected_duration_s" not in sub_args:
+                    sub_args["expected_duration_s"] = default_dur
                 if backend_id and "backend_id" not in sub_args:
                     sub_args["backend_id"] = backend_id
                 one = await self._call_hub_tool("dispatch_autonomous_mission", sub_args)
@@ -379,7 +403,9 @@ class StdioHubBridge:
                 "count": len(results),
             }
             if wait_timeout_s > 0 and task_ids:
-                wait_res = await self._wait_workers(task_ids, min(300.0, wait_timeout_s))
+                wait_res = await self._wait_workers(
+                    task_ids, min(MAX_HOST_WAIT_TIMEOUT_S, wait_timeout_s)
+                )
                 out["wait"] = wait_res
                 out["all_done"] = wait_res["all_done"]
                 out["tasks"] = wait_res["tasks"]
@@ -392,7 +418,7 @@ class StdioHubBridge:
                 timeout_s = float(args.get("timeout_s") or 120)
             except (TypeError, ValueError):
                 timeout_s = 120.0
-            timeout_s = min(300.0, max(1.0, timeout_s))
+            timeout_s = min(MAX_HOST_WAIT_TIMEOUT_S, max(1.0, timeout_s))
             return await self._wait_workers([str(x) for x in raw_ids], timeout_s)
         if name == "check_worker_status":
             return await self._call_hub_tool("get_task_status", {"task_id": str(args["task_id"])})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from gembridge import paths
 
 INSTANCE_FILE = "instance.json"
 LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -38,7 +41,7 @@ def probe_host(host: str) -> str:
 
 
 def probe_gembridge(host: str, port: int, timeout_s: float = 1.5) -> dict[str, Any] | None:
-    """Return /health JSON only if the listener is really GemBridge (not another program)."""
+    """Return /health JSON only if the listener is a live (non-shutting-down) GemBridge."""
     try:
         with httpx.Client(timeout=timeout_s, trust_env=False) as client:
             resp = client.get(f"http://{probe_host(host)}:{port}/health")
@@ -47,7 +50,11 @@ def probe_gembridge(host: str, port: int, timeout_s: float = 1.5) -> dict[str, A
         data = resp.json()
     except (httpx.HTTPError, ValueError):
         return None
-    return data if isinstance(data, dict) and data.get("service") == "gembridge" else None
+    if not isinstance(data, dict) or data.get("service") != "gembridge":
+        return None
+    if data.get("status") == "shutting_down":
+        return None
+    return data
 
 
 def port_in_use(host: str, port: int, timeout_s: float = 0.5) -> bool:
@@ -121,7 +128,7 @@ def find_running_instance(state_dir: Path, host: str, port: int) -> InstanceInfo
     if info is not None:
         if pid_alive(info.pid) and probe_gembridge(info.host, info.port) is not None:
             return InstanceInfo(info.pid, probe_host(info.host), info.port)
-        clear_instance(state_dir, pid=info.pid)  # stale file from a crashed run
+        clear_instance(state_dir, pid=info.pid)
     if probe_gembridge(host, port) is not None:
         return InstanceInfo(None, probe_host(host), port)
     return None
@@ -141,15 +148,27 @@ def wait_for_health(host: str, port: int, timeout_s: float = 25.0) -> bool:
     return wait_until(lambda: probe_gembridge(host, port, 1.0) is not None, timeout_s, 0.4)
 
 
-def spawn_detached(argv: list[str], *, log_path: Path, cwd: Path | None = None) -> subprocess.Popen[bytes]:
+def clean_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Prepare child environment stripped of PyInstaller _MEIPASS2 and stale GEMBRIDGE_PORT."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    env.pop("_MEIPASS2", None)
+    env.pop("GEMBRIDGE_PORT", None)
+    return env
+
+
+def spawn_detached(
+    argv: list[str], *, log_path: Path, cwd: Path | None = None
+) -> subprocess.Popen[bytes]:
     """Start a background process with no console window, logging to a rotating-by-size file."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if log_path.is_file() and log_path.stat().st_size > LOG_MAX_BYTES:
         log_path.unlink(missing_ok=True)
-    env = dict(os.environ)
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONUNBUFFERED"] = "1"
-    kwargs: dict[str, Any] = {"close_fds": True, "cwd": str(cwd) if cwd else None, "env": env}
+    env = clean_child_env()
+    resolved_cwd = cwd if (cwd is not None and cwd.is_dir()) else paths.project_root()
+    cwd_str = str(resolved_cwd) if resolved_cwd.is_dir() else None
+    kwargs: dict[str, Any] = {"close_fds": True, "cwd": cwd_str, "env": env}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
@@ -173,8 +192,13 @@ def serve_argv(
     tray: bool = True,
     open_browser: bool = False,
     wait_for_exit: int | None = None,
+    frozen: bool | None = None,
 ) -> list[str]:
-    argv = [sys.executable, "-m", "gembridge.cli", "serve"]
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if is_frozen:
+        argv = [sys.executable, "serve"]
+    else:
+        argv = [sys.executable, "-m", "gembridge.cli", "serve"]
     if workspace is not None:
         argv += ["--workspace", str(workspace)]
     if host:
@@ -185,6 +209,33 @@ def serve_argv(
         argv.append("--open-browser")
     if wait_for_exit:
         argv += ["--wait-for-exit", str(wait_for_exit)]
+    return argv
+
+
+def desktop_argv(
+    *,
+    workspace: Path | None = None,
+    host: str | None = None,
+    tray: bool = True,
+    wait_for_exit: int | None = None,
+    frozen: bool | None = None,
+) -> list[str]:
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if is_frozen:
+        argv = [sys.executable]
+    else:
+        py = sys.executable
+        pyw = Path(py).with_name("pythonw.exe")
+        exe = str(pyw) if os.name == "nt" and pyw.is_file() else py
+        argv = [exe, "-m", "gembridge.desktop"]
+    if wait_for_exit:
+        argv += ["--wait-for-exit", str(wait_for_exit)]
+    if workspace is not None:
+        argv += ["--workspace", str(workspace)]
+    if host:
+        argv += ["--host", host]
+    if not tray:
+        argv.append("--no-tray")
     return argv
 
 
@@ -201,6 +252,7 @@ class ServerControl:
         host_arg: str | None = None,
         desktop: bool = False,
         on_show: Callable[[], None] | None = None,
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self.state_dir = state_dir
         self.host = host
@@ -209,6 +261,7 @@ class ServerControl:
         self.host_arg = host_arg
         self.desktop = desktop
         self._on_show = on_show
+        self._on_shutdown = on_shutdown
         self.server: Any = None  # uvicorn.Server, attached by cmd_serve / desktop
 
     @property
@@ -223,22 +276,15 @@ class ServerControl:
 
     def spawn_successor(self, *, open_browser: bool = False) -> subprocess.Popen[bytes]:
         """Start the replacement process; it waits for this PID to exit before binding."""
+        target_cwd = paths.project_root()
         if self.desktop:
-            py = sys.executable
-            pyw = Path(py).with_name("pythonw.exe")
-            exe = str(pyw) if os.name == "nt" and pyw.is_file() else py
-            argv = [
-                exe,
-                "-m",
-                "gembridge.desktop",
-                "--wait-for-exit",
-                str(os.getpid()),
-            ]
-            if self.workspace is not None:
-                argv[4:4] = ["--workspace", str(self.workspace)]
-            if self.host_arg:
-                argv += ["--host", self.host_arg]
-            return spawn_detached(argv, log_path=self.log_path, cwd=self.workspace)
+            argv = desktop_argv(
+                workspace=self.workspace,
+                host=self.host_arg,
+                tray=self.tray,
+                wait_for_exit=os.getpid(),
+            )
+            return spawn_detached(argv, log_path=self.log_path, cwd=target_cwd)
         argv = serve_argv(
             workspace=self.workspace,
             host=self.host_arg,
@@ -246,8 +292,13 @@ class ServerControl:
             open_browser=open_browser,
             wait_for_exit=os.getpid(),
         )
-        return spawn_detached(argv, log_path=self.log_path, cwd=self.workspace)
+        return spawn_detached(argv, log_path=self.log_path, cwd=target_cwd)
 
     def request_shutdown(self) -> None:
+        with contextlib.suppress(Exception):
+            clear_instance(self.state_dir, pid=os.getpid())
+        if self._on_shutdown is not None:
+            with contextlib.suppress(Exception):
+                self._on_shutdown()
         if self.server is not None:
             self.server.should_exit = True

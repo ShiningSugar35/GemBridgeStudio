@@ -25,11 +25,14 @@ GEMBRIDGE_AUTO_APPROVE_TOOLS: frozenset[str] = frozenset(
         "wait_for_workers",
         "list_workspaces",
         "read_file",
+        "read_files",
         "list_tree",
         "search_code",
         "git_status_diff",
+        "batch_workspace_ops",
         "get_task_status",
         "get_pending_task",
+        "save_task_checkpoint",
         "apply_changeset",
         "report_task_done",
         "dispatch_autonomous_mission",
@@ -194,14 +197,15 @@ def _build_plugin_rules_md() -> str:
         "These rules apply regardless of which host model is selected in Antigravity.\n"
         "- Offload heavy codebase recon, multi-file refactors, and repetitive coding work to "
         "Gemini Web workers via `delegate_to_gemini` or `delegate_parallel_workers`.\n"
-        "- Do not poll in tight loops; check results with `check_worker_status` when notified "
-        "or ready to verify.\n"
+        "- 默认保持 `execution_mode='chat'`（自动启用原生 Temporary Chat 无痕回收并大幅节省云端 microVM 额度）；"
+        "仅在确需云端网页调研时显式传 `execution_mode='task'`。\n"
+        "- 可根据任务体量传入 `expected_duration_s`（`60~1800` 秒），让后台巡检器自适应调度而不在活跃期浪费查询。\n"
+        "- 等待委派结果时优先给 `delegate_to_gemini` 传 `wait_timeout_s`（默认推荐 `120`、上限 `600` 秒）"
+        "或调用 `wait_for_workers`（`0ms` 事件驱动零 Token 阻塞等待，上限 `600` 秒），严禁高频轮询 `check_worker_status`。\n"
         "- Always verify the returned `<= 3 KB` Ground-Truth receipt (real pre/post SHA-256 "
         "deltas and exit codes) and run targeted local tests before accepting edits.\n"
         "- Use `rollback_worker_changes` with the snapshot ID if a delegated batch fails review.\n"
         "- 当委派任务异常卡住或跑飞时，调用 `cancel_worker_task` 立即终止止损，无需重启桌面进程。\n"
-        "- 等待委派结果时优先给 `delegate_to_gemini` 传 `wait_timeout_s=120` 或调用 `wait_for_workers` "
-        "零 Token 事件等待，不要高频轮询 `check_worker_status`。\n"
         "- 给委派任务推荐传入 `acceptance_command`（服务端客观验收命令，退出码非 0 会拒绝完结并返回报错）"
         "和 `scope_paths`（限定允许修改的路径前缀，启用并发写锁防冲突），避免模型自报完成或越界改动。\n"
     )
@@ -219,14 +223,15 @@ def _build_plugin_skill_md() -> str:
         "## Workflow\n"
         "1. Call `list_worker_accounts` to confirm the local GemBridge Hub is awake.\n"
         "2. Call `delegate_to_gemini` (single task) or `delegate_parallel_workers` (independent "
-        "sub-tasks fanned out across separate Gemini accounts).\n"
-        "3. Wait for completion and call `check_worker_status` to inspect the `<= 3 KB` "
-        "Ground-Truth receipt.\n"
-        "4. Review changed files, run targeted tests, or call `rollback_worker_changes` if needed.\n"
+        "sub-tasks). Keep `execution_mode='chat'` by default (Temporary Chat + Fresh-Tab Baton Handoff); "
+        "pass `execution_mode='task'` only when cloud web browsing is required, and optionally set "
+        "`expected_duration_s` (`60~1800`) for large tasks.\n"
+        "3. Wait for completion via `wait_timeout_s=120` (up to `600`) or `wait_for_workers(timeout_s=120..600)` "
+        "for zero-token `0ms` event wakeup, rather than polling `check_worker_status`.\n"
+        "4. Review changed files in the `<= 3 KB` Ground-Truth receipt, run targeted tests, "
+        "or call `rollback_worker_changes` if needed.\n"
         "5. 当委派任务异常卡住时可调用 `cancel_worker_task` 立即终止止损。\n"
-        "6. 等待任务完成优先传 `wait_timeout_s=120` 或调用 `wait_for_workers` 零 Token 阻塞等待，"
-        "不要高频轮询 `check_worker_status`。\n"
-        "7. 委派时推荐同时传入 `acceptance_command`（自动验收命令，失败不结算收据）与 "
+        "6. 委派时推荐同时传入 `acceptance_command`（自动验收命令，失败不结算收据）与 "
         "`scope_paths`（限定可写路径范围，并发任务互不踩踏）。\n"
     )
 
@@ -321,7 +326,6 @@ def install_antigravity_plugin(
     server_entry = build_stdio_server_entry(py_exe, hub_url=hub_url, hub_key=hub_key)
     hooks_cfg = _build_hooks_config(py_exe)
 
-    # 1. Native plugin bundle under ~/.gemini/config/plugins/gembridge/
     plugin_manifest = {"name": PLUGIN_NAME}
     manifest_path = pdir / "plugin.json"
     _write_json_ascii(manifest_path, plugin_manifest)
@@ -350,7 +354,6 @@ def install_antigravity_plugin(
         with contextlib.suppress(Exception):
             ensure_plugin_junction(default_plugin_link, pdir)
 
-    # 2. Safe incremental merge into existing ~/.gemini/config/{mcp_config,hooks}.json
     global_mcp = paths.config_dir / "mcp_config.json"
     if global_mcp.is_file():
         bak = merge_mcp_config(global_mcp, server_entry)
@@ -365,7 +368,6 @@ def install_antigravity_plugin(
         if bak:
             report.backups_created.append(bak)
 
-    # 3. agy CLI compatibility (~/.gemini/antigravity-cli/mcp_config.json)
     if merge_cli_config and (paths.cli_exists or paths.cli_dir.parent.exists()):
         cli_mcp = paths.cli_dir / "mcp_config.json"
         bak = merge_mcp_config(cli_mcp, server_entry)

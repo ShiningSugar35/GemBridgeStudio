@@ -13,8 +13,10 @@ from gembridge.browser.cdp_client import (
     CDPSelection,
     DiscoveredModel,
     classify_and_select_model,
+    is_valid_custom_model_input,
     list_cdp_http_targets,
-    pick_highest_thinking_tier,
+    match_custom_model_label,
+    normalize_model_token,
     wait_for_cdp_debugger_url,
 )
 from gembridge.browser.isolator import (
@@ -70,8 +72,10 @@ __all__ = [
     "classify_and_select_model",
     "evaluate_auto_allow_candidate",
     "install_auto_allow_via_cdp",
+    "is_valid_custom_model_input",
     "list_cdp_http_targets",
-    "pick_highest_thinking_tier",
+    "match_custom_model_label",
+    "normalize_model_token",
     "pointer_width_bits",
     "wait_for_cdp_debugger_url",
 ]

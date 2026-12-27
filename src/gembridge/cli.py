@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import os
 import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import httpx
 
-from gembridge import runtime
+from gembridge import paths, runtime
 from gembridge.backends import ExecutionBackend, LocalBackend, build_backend_from_config
 from gembridge.browser import BrowserEnvironmentResolver, MultiAccountWorkerPool
 from gembridge.core.models import AppConfig, WorkspaceRoot
@@ -29,9 +32,27 @@ from gembridge.ui import ConfigStore, GemBridgeTray, TrayActions, build_full_app
 
 
 def _default_state_dir() -> Path:
-    from gembridge import paths
-
     return paths.state_dir()
+
+
+def make_tray_visibility_callbacks(
+    app: Any,
+    pool: MultiAccountWorkerPool,
+) -> tuple[Callable[[], bool], Callable[[], bool]]:
+    """Build thread-safe (is_background_visible, toggle_visibility) callbacks for pystray."""
+
+    def _is_visible() -> bool:
+        return pool.is_background_visible()
+
+    def _toggle() -> bool:
+        target = not pool.is_background_visible()
+        pool._background_visible = target
+        loop = getattr(app.state, "event_loop", None)
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(pool.set_all_visibility(target), loop)
+        return target
+
+    return _is_visible, _toggle
 
 
 def resolve_listen_port(
@@ -111,6 +132,8 @@ def _bootstrap_runtime(
         resolver=resolver,
         idle_hibernate_s=cfg.idle_hibernate_s,
         app_names=[cfg.app_name],
+        unlock_single_project_session_limit=cfg.unlock_single_project_session_limit,
+        max_concurrent_tabs_per_account=cfg.max_concurrent_tabs_per_account,
     )
     for acct in cfg.accounts:
         pool.register_account(acct)
@@ -176,9 +199,7 @@ def cmd_install_agent(args: argparse.Namespace) -> int:
     hub_key = args.hub_key or cfg.hub_key or ""
     target = args.target
     if target == "antigravity":
-        from gembridge import paths as gb_paths
-
-        target_plugin_dir = Path(cfg.plugin_dir) if cfg.plugin_dir else gb_paths.plugin_dir()
+        target_plugin_dir = Path(cfg.plugin_dir) if cfg.plugin_dir else paths.plugin_dir()
         rep = install_antigravity_plugin(
             hub_url=hub_url, hub_key=hub_key, plugin_dir=target_plugin_dir
         )
@@ -207,14 +228,16 @@ def cmd_wake(args: argparse.Namespace) -> int:
     runtime.spawn_detached(
         runtime.serve_argv(tray=False),
         log_path=state_dir / "logs" / "gembridge.log",
-        cwd=Path.cwd(),
+        cwd=paths.project_root(),
     )
     if not args.silent:
         print("GemBridge wake requested.")
     return 0
 
 
-def _effective_endpoint(state_dir: Path, *, cli_port: int | None = None, cli_host: str | None = None) -> tuple[AppConfig, str, int]:
+def _effective_endpoint(
+    state_dir: Path, *, cli_port: int | None = None, cli_host: str | None = None
+) -> tuple[AppConfig, str, int]:
     cfg = ConfigStore(state_dir).load()
     port = resolve_listen_port(
         cfg,
@@ -266,7 +289,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
     runtime.spawn_detached(
         runtime.serve_argv(host=args.host, tray=not args.no_tray),
         log_path=log_path,
-        cwd=Path.cwd(),
+        cwd=paths.project_root(),
     )
     if not runtime.wait_for_health(host, port, timeout_s=args.timeout):
         print(f"启动超时，未检测到服务。请查看日志：{log_path}", file=sys.stderr)
@@ -292,16 +315,22 @@ def cmd_restart(args: argparse.Namespace) -> int:
     existing = runtime.find_running_instance(state_dir, host, port)
     if existing is None:
         print("GemBridge 当前未运行，直接启动。")
-        return cmd_launch(argparse.Namespace(host=args.host, no_tray=args.no_tray, timeout=args.timeout))
+        return cmd_launch(
+            argparse.Namespace(host=args.host, no_tray=args.no_tray, timeout=args.timeout)
+        )
     print(f"正在重启 GemBridge（当前 {existing.url}）…")
     try:
-        result = _post_local(existing.host, existing.port, "/api/system/restart", {"open_browser": True})
+        result = _post_local(
+            existing.host, existing.port, "/api/system/restart", {"open_browser": True}
+        )
     except (httpx.HTTPError, ValueError) as exc:
         print(f"重启请求失败：{exc}", file=sys.stderr)
         return 1
     new_url = str(result.get("url") or existing.url)
     new_port = int(new_url.rstrip("/").rsplit(":", 1)[-1])
-    runtime.wait_until(lambda: not runtime.pid_alive(existing.pid) if existing.pid else True, 20.0)
+    runtime.wait_until(
+        lambda: not runtime.pid_alive(existing.pid) if existing.pid else True, 20.0
+    )
     time.sleep(0.5)
     if not runtime.wait_for_health(host, new_port, timeout_s=args.timeout):
         print("重启后未检测到服务，请查看日志或重新双击启动脚本。", file=sys.stderr)
@@ -337,7 +366,6 @@ def cmd_serve(args: argparse.Namespace) -> int:
     _cfg0, host, port = _effective_endpoint(state_dir, cli_port=args.port, cli_host=args.host)
 
     if args.wait_for_exit:
-        # Restart successor: let the previous process release the port first.
         runtime.wait_until(lambda: not runtime.pid_alive(args.wait_for_exit), 30.0)
         runtime.wait_until(lambda: not runtime.port_in_use(host, port), 20.0)
 
@@ -368,12 +396,24 @@ def cmd_serve(args: argparse.Namespace) -> int:
         uvicorn.Config(app, host=host, port=port, log_level="info", timeout_graceful_shutdown=5)
     )
     use_tray = bool(args.tray and sys.platform == "win32")
+    tray_holder: dict[str, GemBridgeTray | None] = {"tray": None}
+
+    def _on_shutdown() -> None:
+        mark = getattr(app.state, "mark_shutting_down", None)
+        if callable(mark):
+            mark()
+        t_obj = tray_holder["tray"]
+        if t_obj is not None:
+            with contextlib.suppress(Exception):
+                t_obj.stop()
+
     control = runtime.ServerControl(
         state_dir=state_dir,
         host=host,
         workspace=ws,
         tray=use_tray,
         host_arg=args.host,
+        on_shutdown=_on_shutdown,
     )
     control.server = server
     app.state.control = control
@@ -387,9 +427,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
+    def _tray_restart() -> None:
+        mark = getattr(app.state, "mark_shutting_down", None)
+        if callable(mark):
+            mark()
+        control.spawn_successor(open_browser=True)
+        control.request_shutdown()
+
     runtime.write_instance(state_dir, pid=os.getpid(), host=runtime.probe_host(host), port=port)
     try:
         if use_tray:
+            is_vis, toggle_vis = make_tray_visibility_callbacks(app, pool)
             tray = GemBridgeTray(
                 TrayActions(
                     console_url=console_url,
@@ -397,10 +445,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     starter_prompt_provider=lambda: (
                         f"@{cfg.app_name} 先用 list_workspaces 确认连接，再帮我检查当前项目结构与待办事项。"
                     ),
+                    toggle_visibility=toggle_vis,
+                    is_background_visible=is_vis,
                     graceful_quit=control.request_shutdown,
-                    restart=lambda: (control.spawn_successor(open_browser=True), control.request_shutdown()),
+                    restart=_tray_restart,
                 )
             )
+            tray_holder["tray"] = tray
 
             def _run_server() -> None:
                 try:
@@ -415,7 +466,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             if not tray.run_blocking():
                 srv_thread.join()
             else:
-                server.should_exit = True
+                control.request_shutdown()
                 srv_thread.join(timeout=10.0)
         else:
             try:

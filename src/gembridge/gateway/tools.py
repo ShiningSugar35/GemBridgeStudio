@@ -1,4 +1,4 @@
-"""MCP 2026 ToolAnnotations catalog and atomic tool dispatcher."""
+"""MCP 2026 ToolAnnotations catalog, Mcp-Session-Id affinity, and atomic tool dispatcher."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import posixpath
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,9 +19,16 @@ from typing import Any, Literal
 
 from gembridge.backends.base import ExecutionBackend
 from gembridge.backends.local import LocalBackend
-from gembridge.core.ledger import RECEIPT_MAX_BYTES, GroundTruthLedger, OutputCompactor
+from gembridge.core.ledger import (
+    RECEIPT_MAX_BYTES,
+    GroundTruthLedger,
+    OutputCompactor,
+    _truncate_utf8,
+)
 from gembridge.core.models import (
+    IN_FLIGHT_TASK_STATUSES,
     ChangesetOperation,
+    ExecutionMode,
     GroundTruthReceipt,
     TaskCapsule,
     utc_now_iso,
@@ -28,8 +36,17 @@ from gembridge.core.models import (
 from gembridge.core.outline import build_code_outline
 from gembridge.core.security import redact_secrets
 from gembridge.core.snapshots import CASSnapshotStore, sha256_bytes
-from gembridge.gateway.catalog import (
-    TOOL_CATALOG,
+from gembridge.gateway.catalog import TOOL_CATALOG
+
+SESSION_AFFINITY_MAX = 256
+HANDOFF_BATON_MAX_BYTES = 2048
+CLAIMABLE_TASK_STATUSES = ("pending", "dispatched", "handoff_pending")
+TERMINAL_OR_BLOCKED_STATUSES = ("cancelled", "completed", "failed", "needs_human", "paused")
+
+WORKER_EXECUTION_HINT = (
+    "优先用 batch_workspace_ops / read_files 合并只读探索，用 apply_changeset(verify_command=...) "
+    "一步完成改码与测试验证；若单轮工具预算将尽仍未完成，可调用 save_task_checkpoint"
+    "（或在 report_task_done(status='paused', summary=...) / 留存进度）等待系统自动换新页接力。"
 )
 
 
@@ -53,6 +70,8 @@ class MissionRecord:
     status: str = "queued"
     turn: int = 0
     max_turns: int = 12
+    execution_mode: str = "chat"
+    expected_duration_s: float | None = None
     context_files: list[str] = field(default_factory=list)
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now_iso)
@@ -71,6 +90,8 @@ class MissionRecord:
             "status": self.status,
             "turn": self.turn,
             "max_turns": self.max_turns,
+            "execution_mode": self.execution_mode,
+            "expected_duration_s": self.expected_duration_s,
             "context_files": self.context_files,
             "checkpoints": self.checkpoints,
             "created_at": self.created_at,
@@ -81,7 +102,7 @@ class MissionRecord:
 
 
 class TaskRuntimeStore:
-    """Thread-safe task capsule queue, ledger tracker, and durable mission persistence."""
+    """Thread-safe task capsule queue, session affinity map, ledger tracker, and mission persistence."""
 
     def __init__(self, state_dir: Path | None = None) -> None:
         self.state_dir = state_dir
@@ -93,12 +114,14 @@ class TaskRuntimeStore:
         self._ledgers: dict[str, GroundTruthLedger] = {}
         self._receipts: dict[str, GroundTruthReceipt] = {}
         self._missions: dict[str, MissionRecord] = {}
-        self._snapshot_roots: dict[str, str] = {}  # snapshot_id -> backend_id
-        self._snapshot_groups: dict[str, list[str]] = {}  # snapshot_id -> sibling ids
+        self._snapshot_roots: dict[str, str] = {}
+        self._snapshot_groups: dict[str, list[str]] = {}
         self._last_tool_call_at: dict[str, float] = {}
+        self._session_task_map: OrderedDict[str, str] = OrderedDict()
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._waiters_lock = threading.Lock()
         self._enqueue_listener: Callable[[TaskCapsule], None] | None = None
+        self._state_listeners: list[Callable[[str, dict[str, Any]], None]] = []
         if self.runs_dir is not None:
             self._load_persisted_missions()
 
@@ -106,6 +129,24 @@ class TaskRuntimeStore:
         """Register a callback fired whenever a task capsule is enqueued."""
         with self._lock:
             self._enqueue_listener = listener
+
+    def add_state_listener(self, listener: Callable[[str, dict[str, Any]], None]) -> None:
+        """Register a lifecycle event listener (for FlightRecorder and scheduler fast-wake)."""
+        with self._lock:
+            if listener not in self._state_listeners:
+                self._state_listeners.append(listener)
+
+    def remove_state_listener(self, listener: Callable[[str, dict[str, Any]], None]) -> None:
+        with self._lock:
+            if listener in self._state_listeners:
+                self._state_listeners.remove(listener)
+
+    def _emit_state_event(self, event: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            listeners = list(self._state_listeners)
+        for fn in listeners:
+            with contextlib.suppress(Exception):
+                fn(event, payload)
 
     def _load_persisted_missions(self) -> None:
         assert self.runs_dir is not None
@@ -132,13 +173,13 @@ class TaskRuntimeStore:
                 continue
         # Startup zombie repair: tasks left in-flight by a dead process must not stay running.
         for rec in self._missions.values():
-            if rec.status in ("running", "queued", "pending"):
+            if rec.status in ("running", "dispatched", "handoff_pending", "queued", "pending"):
                 rec.status = "failed"
                 rec.updated_at = utc_now_iso()
                 rec.checkpoints.append({"turn": rec.turn, "action": "interrupted_by_restart"})
                 self._persist_mission(rec)
         for cap in self._tasks.values():
-            if cap.status in ("running", "pending"):
+            if cap.status in ("running", "dispatched", "handoff_pending", "pending"):
                 cap.status = "failed"
                 cap.updated_at = utc_now_iso()
                 self._persist_task(cap)
@@ -153,6 +194,46 @@ class TaskRuntimeStore:
             return
         _atomic_json_write(self.runs_dir / f"task_{capsule.task_id}.json", capsule.model_dump())
 
+    def bind_session_task(self, mcp_session_id: str | None, task_id: str) -> None:
+        """Bind Mcp-Session-Id -> task_id in a 256-entry bounded LRU (updating on fresh-tab handoff)."""
+        sid = (mcp_session_id or "").strip()
+        if not sid or not task_id:
+            return
+        with self._lock:
+            stale = [
+                old_sid
+                for old_sid, mapped_tid in self._session_task_map.items()
+                if mapped_tid == task_id and old_sid != sid
+            ]
+            for old_sid in stale:
+                self._session_task_map.pop(old_sid, None)
+            self._session_task_map[sid] = task_id
+            self._session_task_map.move_to_end(sid)
+            while len(self._session_task_map) > SESSION_AFFINITY_MAX:
+                self._session_task_map.popitem(last=False)
+
+    def unbind_task_sessions(self, task_id: str) -> None:
+        with self._lock:
+            stale = [sid for sid, tid in self._session_task_map.items() if tid == task_id]
+            for sid in stale:
+                self._session_task_map.pop(sid, None)
+
+    def resolve_task_by_session(self, mcp_session_id: str | None) -> str | None:
+        """Return active task_id bound to Mcp-Session-Id, or None if unbound/terminal."""
+        sid = (mcp_session_id or "").strip()
+        if not sid:
+            return None
+        with self._lock:
+            tid = self._session_task_map.get(sid)
+            if not tid:
+                return None
+            cap = self._tasks.get(tid)
+            if cap is None or cap.status not in IN_FLIGHT_TASK_STATUSES:
+                self._session_task_map.pop(sid, None)
+                return None
+            self._session_task_map.move_to_end(sid)
+            return tid
+
     def enqueue_task(self, capsule: TaskCapsule) -> TaskCapsule:
         with self._lock:
             self._tasks[capsule.task_id] = capsule
@@ -164,6 +245,16 @@ class TaskRuntimeStore:
             listener = self._enqueue_listener
         if listener is not None:
             listener(capsule)
+        self._emit_state_event(
+            "task/enqueued",
+            {
+                "task_id": capsule.task_id,
+                "project_id": capsule.project_id,
+                "backend_id": capsule.backend_id,
+                "execution_mode": capsule.execution_mode,
+                "title": capsule.title,
+            },
+        )
         return capsule
 
     def pending_tasks(self) -> list[TaskCapsule]:
@@ -176,16 +267,22 @@ class TaskRuntimeStore:
         task_id: str,
         *,
         account_id: str,
-        status: Literal["running", "needs_human"] = "running",
+        status: Literal["dispatched", "running", "needs_human"] = "dispatched",
         checkpoint_action: str = "dispatched",
     ) -> None:
-        """Persist dispatch outcome for a task and any linked autonomous mission."""
+        """Persist dispatch outcome (defaults to 'dispatched' until get_pending_task claims it)."""
+        title = ""
+        project_id = "default"
+        execution_mode = "chat"
         with self._lock:
             cap = self._tasks.get(task_id)
             if cap is not None:
                 cap.account_id = account_id
                 cap.status = status
                 cap.updated_at = utc_now_iso()
+                title = cap.title
+                project_id = cap.project_id
+                execution_mode = cap.execution_mode
                 self._persist_task(cap)
             for rec in self._missions.values():
                 if rec.task_id == task_id:
@@ -197,6 +294,28 @@ class TaskRuntimeStore:
                     self._persist_mission(rec)
         if status == "needs_human":
             self._notify_waiters()
+            self._emit_state_event(
+                "task/failed",
+                {
+                    "task_id": task_id,
+                    "project_id": project_id,
+                    "account_id": account_id,
+                    "status": "needs_human",
+                    "action": checkpoint_action,
+                },
+            )
+        else:
+            self._emit_state_event(
+                "task/dispatched",
+                {
+                    "task_id": task_id,
+                    "project_id": project_id,
+                    "account_id": account_id,
+                    "status": status,
+                    "execution_mode": execution_mode,
+                    "title": title,
+                },
+            )
 
     def get_task(self, task_id: str) -> TaskCapsule | None:
         with self._lock:
@@ -234,39 +353,201 @@ class TaskRuntimeStore:
         with self._lock:
             return self._snapshot_roots.get(snapshot_id)
 
+    def save_checkpoint_note(self, task_id: str, next_steps: str) -> TaskCapsule | None:
+        """Record a concise worker handoff note into TaskCapsule.metadata['handoff_note']."""
+        clean_note, _ = _truncate_utf8(redact_secrets(str(next_steps or "").strip()), 800)
+        with self._lock:
+            cap = self._tasks.get(task_id)
+            if cap is None:
+                return None
+            cap.metadata["handoff_note"] = clean_note
+            cap.updated_at = utc_now_iso()
+            self._persist_task(cap)
+        self._emit_state_event(
+            "task/checkpoint",
+            {"task_id": task_id, "note": clean_note[:160]},
+        )
+        return cap
+
+    def solidify_handoff_baton(
+        self, task_id: str, *, max_bytes: int = HANDOFF_BATON_MAX_BYTES
+    ) -> dict[str, Any]:
+        """Freeze GroundTruthLedger progress + last command + handoff_note (<=2 KB) for fresh-tab relay."""
+        limit = max(512, min(HANDOFF_BATON_MAX_BYTES, int(max_bytes)))
+        with self._lock:
+            cap = self._tasks.get(task_id)
+            ledger = self._ledgers.get(task_id)
+            changed = [
+                {
+                    "path": fc.path,
+                    "action": fc.action,
+                    "post_sha256": fc.post_sha256,
+                }
+                for fc in (ledger.changed_files() if ledger is not None else [])
+            ]
+            last_cmd_dict: dict[str, Any] | None = None
+            if ledger is not None and ledger._commands:
+                last_cmd = ledger._commands[-1]
+                err_ex, _ = _truncate_utf8(last_cmd.stderr_excerpt, 240)
+                out_ex, _ = _truncate_utf8(last_cmd.stdout_excerpt, 160)
+                last_cmd_dict = {
+                    "command": last_cmd.command,
+                    "exit_code": last_cmd.exit_code,
+                    "timed_out": last_cmd.timed_out,
+                    "stderr_excerpt": err_ex,
+                    "stdout_excerpt": out_ex,
+                }
+            note = (cap.metadata.get("handoff_note", "") if cap is not None else "") or ""
+            note, _ = _truncate_utf8(note, 512)
+            baton: dict[str, Any] = {
+                "changed_files": changed,
+                "last_command": last_cmd_dict,
+                "handoff_note": note,
+            }
+
+            def _baton_bytes() -> int:
+                raw = json.dumps(baton, ensure_ascii=False, separators=(",", ":"))
+                return len(raw.encode("utf-8"))
+
+            if _baton_bytes() > limit and baton["last_command"] is not None:
+                lc = baton["last_command"]
+                lc["stdout_excerpt"], _ = _truncate_utf8(str(lc.get("stdout_excerpt") or ""), 64)
+                lc["stderr_excerpt"], _ = _truncate_utf8(str(lc.get("stderr_excerpt") or ""), 96)
+            while _baton_bytes() > limit and len(baton["changed_files"]) > 1:
+                baton["changed_files"].pop(0)
+            if _baton_bytes() > limit and baton["handoff_note"]:
+                baton["handoff_note"], _ = _truncate_utf8(str(baton["handoff_note"]), 160)
+
+            account_id = None
+            project_id = "default"
+            if cap is not None:
+                cap.metadata["handoff_baton"] = json.dumps(
+                    baton, ensure_ascii=True, separators=(",", ":")
+                )
+                cap.status = "handoff_pending"
+                cap.updated_at = utc_now_iso()
+                account_id = cap.account_id
+                project_id = cap.project_id
+                self._persist_task(cap)
+            for rec in self._missions.values():
+                if rec.task_id == task_id and rec.status in IN_FLIGHT_TASK_STATUSES:
+                    rec.status = "handoff_pending"
+                    rec.updated_at = utc_now_iso()
+                    self._persist_mission(rec)
+            self.unbind_task_sessions(task_id)
+
+        self._emit_state_event(
+            "task/handoff",
+            {
+                "task_id": task_id,
+                "project_id": project_id,
+                "account_id": account_id,
+                "changed_files_count": len(baton["changed_files"]),
+            },
+        )
+        return baton
+
     def claim_pending_task(
         self,
         *,
         task_id: str | None = None,
         worker_slot: str | None = None,
         claim: bool = True,
+        mcp_session_id: str | None = None,
+        checkpoint_note: str | None = None,
     ) -> TaskCapsule | None:
+        """Strictly gated task claim: blocks terminal/foreign-running tasks and binds Mcp-Session-Id."""
+        sid = (mcp_session_id or "").strip() or None
+        transitioned = False
         with self._lock:
             target: TaskCapsule | None = None
-            if task_id is not None:
-                target = self._tasks.get(task_id)
+            if task_id is not None and str(task_id).strip():
+                cand = self._tasks.get(str(task_id).strip())
+                if cand is None or cand.status in TERMINAL_OR_BLOCKED_STATUSES:
+                    return None
+                if cand.status == "running":
+                    if not claim:
+                        target = cand
+                    elif sid and self._session_task_map.get(sid) == cand.task_id:
+                        # Idempotent re-read from the EXACT same MCP session
+                        target = cand
+                    else:
+                        return None
+                elif cand.status in CLAIMABLE_TASK_STATUSES:
+                    target = cand
+                else:
+                    return None
             else:
-                # Prefer task pinned to this worker slot, otherwise oldest pending
-                for cap in self._tasks.values():
-                    if cap.status == "pending" and worker_slot and cap.account_id == worker_slot:
-                        target = cap
-                        break
-                if target is None:
-                    for cap in self._tasks.values():
-                        if cap.status == "pending" and (
-                            not worker_slot or cap.account_id in (None, worker_slot)
-                        ):
-                            target = cap
+                # 1. Idempotent re-read if this session already claimed an active task
+                if sid and sid in self._session_task_map:
+                    bound_tid = self._session_task_map[sid]
+                    bound_cap = self._tasks.get(bound_tid)
+                    if bound_cap is not None and bound_cap.status in IN_FLIGHT_TASK_STATUSES:
+                        target = bound_cap
+                # 2. Prefer dispatched/handoff_pending, then pending, matching worker_slot
+                if target is None and worker_slot:
+                    for desired in (("dispatched", "handoff_pending"), ("pending",)):
+                        for cap in self._tasks.values():
+                            if cap.status in desired and cap.account_id == worker_slot:
+                                target = cap
+                                break
+                        if target is not None:
                             break
+                if target is None:
+                    for desired in (("dispatched", "handoff_pending"), ("pending",)):
+                        for cap in self._tasks.values():
+                            if cap.status in desired and (
+                                not worker_slot or cap.account_id in (None, worker_slot)
+                            ):
+                                target = cap
+                                break
+                        if target is not None:
+                            break
+
             if target is None:
                 return None
-            if claim and target.status == "pending":
-                target.status = "running"
+
+            if checkpoint_note and str(checkpoint_note).strip():
+                clean_note, _ = _truncate_utf8(
+                    redact_secrets(str(checkpoint_note).strip()), 800
+                )
+                target.metadata["handoff_note"] = clean_note
                 target.updated_at = utc_now_iso()
-                if worker_slot and not target.account_id:
-                    target.account_id = worker_slot
                 self._persist_task(target)
-            return target
+
+            if claim:
+                if target.status in CLAIMABLE_TASK_STATUSES:
+                    target.status = "running"
+                    target.updated_at = utc_now_iso()
+                    if worker_slot and not target.account_id:
+                        target.account_id = worker_slot
+                    self._persist_task(target)
+                    for rec in self._missions.values():
+                        if rec.task_id == target.task_id and rec.status in (
+                            "queued",
+                            "dispatched",
+                            "handoff_pending",
+                        ):
+                            rec.status = "running"
+                            rec.updated_at = utc_now_iso()
+                            rec.checkpoints.append({"turn": rec.turn, "action": "claimed"})
+                            self._persist_mission(rec)
+                    transitioned = True
+                if sid:
+                    self.bind_session_task(sid, target.task_id)
+
+        if transitioned:
+            self._emit_state_event(
+                "task/claimed",
+                {
+                    "task_id": target.task_id,
+                    "project_id": target.project_id,
+                    "account_id": target.account_id,
+                    "mcp_session_id": (sid or "")[:12] or None,
+                    "title": target.title,
+                },
+            )
+        return target
 
     def complete_task(
         self,
@@ -275,6 +556,9 @@ class TaskRuntimeStore:
         status: Literal["completed", "failed", "needs_human", "paused"] = "completed",
         summary: str = "",
     ) -> GroundTruthReceipt:
+        account_id: str | None = None
+        project_id = "default"
+        title = ""
         with self._lock:
             ledger = self.get_or_create_ledger(task_id)
             receipt = ledger.build_receipt(
@@ -287,14 +571,32 @@ class TaskRuntimeStore:
             if capsule is not None:
                 capsule.status = status
                 capsule.updated_at = utc_now_iso()
+                account_id = capsule.account_id
+                project_id = capsule.project_id
+                title = capsule.title
                 self._persist_task(capsule)
             for rec in self._missions.values():
                 if rec.task_id == task_id:
                     rec.status = status
                     rec.updated_at = utc_now_iso()
                     self._persist_mission(rec)
+            if status in ("completed", "failed"):
+                self.unbind_task_sessions(task_id)
         self.prune_history()
         self._notify_waiters()
+        ev_name = "task/completed" if status == "completed" else "task/failed"
+        self._emit_state_event(
+            ev_name,
+            {
+                "task_id": task_id,
+                "project_id": project_id,
+                "account_id": account_id,
+                "status": status,
+                "title": title,
+                "summary": redact_secrets(summary)[:240],
+                "files_changed": len(receipt.files_changed),
+            },
+        )
         return receipt
 
     def get_receipt(self, task_id: str) -> GroundTruthReceipt | None:
@@ -337,7 +639,11 @@ class TaskRuntimeStore:
                 continue
             status = cap.status if cap is not None else (m.status if m else "not_found")
             if m is not None and m.status in (
-                "completed", "failed", "cancelled", "needs_human", "paused"
+                "completed",
+                "failed",
+                "cancelled",
+                "needs_human",
+                "paused",
             ):
                 status = m.status
             rcpt = self.get_receipt(tid)
@@ -387,7 +693,7 @@ class TaskRuntimeStore:
                     }
                 try:
                     await asyncio.wait_for(ev.wait(), timeout=rem)
-                except TimeoutError:
+                except (asyncio.TimeoutError, TimeoutError):
                     final_summary = self._summarize_wait_ids(ids)
                     return {
                         "all_done": final_summary["all_done"],
@@ -434,7 +740,8 @@ class TaskRuntimeStore:
         with self._lock:
             limit = max(0, int(max_terminal))
             terminal = [
-                m for m in self._missions.values()
+                m
+                for m in self._missions.values()
                 if m.status in ("completed", "failed", "cancelled")
             ]
             if len(terminal) <= limit:
@@ -451,6 +758,7 @@ class TaskRuntimeStore:
                     with contextlib.suppress(OSError):
                         (self.runs_dir / f"{m.mission_id}.json").unlink(missing_ok=True)
             for tid in tids:
+                self.unbind_task_sessions(tid)
                 self._tasks.pop(tid, None)
                 self._ledgers.pop(tid, None)
                 self._receipts.pop(tid, None)
@@ -463,6 +771,9 @@ class TaskRuntimeStore:
     def cancel_task(self, task_id: str, *, reason: str = "") -> dict[str, Any]:
         """Cancel a running/pending worker task and linked missions to stop supervision."""
         result: dict[str, Any] = {}
+        account_id: str | None = None
+        project_id = "default"
+        real_task_id = task_id
         with self._lock:
             cap = self._tasks.get(task_id)
             missions = [
@@ -478,6 +789,8 @@ class TaskRuntimeStore:
                     cap = self._tasks.get(real_task_id)
                 now = utc_now_iso()
                 if cap is not None:
+                    account_id = cap.account_id
+                    project_id = cap.project_id
                     cap.status = "cancelled"
                     if reason:
                         cap.metadata["cancel_reason"] = reason[:200]
@@ -496,6 +809,7 @@ class TaskRuntimeStore:
                         )
                         self._persist_mission(rec)
                 self._receipts.pop(real_task_id, None)
+                self.unbind_task_sessions(real_task_id)
                 result = {
                     "ok": True,
                     "found": True,
@@ -505,6 +819,16 @@ class TaskRuntimeStore:
         if result.get("ok"):
             self.prune_history()
             self._notify_waiters()
+            self._emit_state_event(
+                "task/failed",
+                {
+                    "task_id": real_task_id,
+                    "project_id": project_id,
+                    "account_id": account_id,
+                    "status": "cancelled",
+                    "summary": redact_secrets(reason)[:200],
+                },
+            )
         return result
 
     def create_mission(
@@ -516,10 +840,16 @@ class TaskRuntimeStore:
         title: str = "",
         context_files: list[str] | None = None,
         task_weight: Literal["fast", "deep"] = "deep",
+        execution_mode: ExecutionMode = "chat",
+        expected_duration_s: float | None = None,
         max_turns: int = 12,
         acceptance_command: str | None = None,
         scope_paths: list[str] | None = None,
     ) -> MissionRecord:
+        mode: ExecutionMode = "task" if str(execution_mode or "chat").lower() == "task" else "chat"
+        exp_dur: float | None = None
+        if expected_duration_s is not None:
+            exp_dur = max(60.0, min(1800.0, float(expected_duration_s)))
         with self._lock:
             mission_id = f"mission_{uuid.uuid4().hex[:10]}"
             task_id = f"T_{uuid.uuid4().hex[:8]}"
@@ -533,10 +863,11 @@ class TaskRuntimeStore:
                 acceptance_command=acceptance_command,
                 scope_paths=list(scope_paths or []),
                 task_weight=task_weight,
+                execution_mode=mode,
+                expected_duration_s=exp_dur,
                 status="pending",
                 metadata={"mission_id": mission_id},
             )
-            self.enqueue_task(capsule)
             rec = MissionRecord(
                 mission_id=mission_id,
                 task_id=task_id,
@@ -546,13 +877,16 @@ class TaskRuntimeStore:
                 instructions=instructions,
                 status="queued",
                 max_turns=max_turns,
+                execution_mode=mode,
+                expected_duration_s=exp_dur,
                 context_files=list(context_files or []),
                 acceptance_command=acceptance_command,
                 scope_paths=list(scope_paths or []),
             )
             self._missions[mission_id] = rec
             self._persist_mission(rec)
-            return rec
+        self.enqueue_task(capsule)
+        return rec
 
     def get_mission(self, mission_id: str) -> MissionRecord | None:
         with self._lock:
@@ -567,16 +901,27 @@ class TaskRuntimeStore:
             return sum(1 for c in self._tasks.values() if c.status == "pending")
 
     def running_task_counts(self) -> dict[str, int]:
+        """Count in-flight tasks ('dispatched', 'handoff_pending', 'running') per account."""
         with self._lock:
             counts: dict[str, int] = {}
             for c in self._tasks.values():
-                if c.status == "running" and c.account_id:
+                if c.status in IN_FLIGHT_TASK_STATUSES and c.account_id:
                     counts[c.account_id] = counts.get(c.account_id, 0) + 1
             return counts
 
-    def running_tasks(self) -> list[TaskCapsule]:
+    def active_projects_by_account(self) -> dict[str, set[str]]:
+        """Map account_id -> set of project_ids currently in-flight on that account."""
         with self._lock:
-            return [c for c in self._tasks.values() if c.status == "running"]
+            out: dict[str, set[str]] = {}
+            for c in self._tasks.values():
+                if c.status in IN_FLIGHT_TASK_STATUSES and c.account_id:
+                    out.setdefault(c.account_id, set()).add(c.project_id)
+            return out
+
+    def running_tasks(self) -> list[TaskCapsule]:
+        """Return all in-flight tasks ('dispatched', 'handoff_pending', 'running')."""
+        with self._lock:
+            return [c for c in self._tasks.values() if c.status in IN_FLIGHT_TASK_STATUSES]
 
     def running_project_count(self, account_id: str) -> int:
         with self._lock:
@@ -584,16 +929,16 @@ class TaskRuntimeStore:
                 {
                     c.project_id
                     for c in self._tasks.values()
-                    if c.account_id == account_id and c.status == "running"
+                    if c.account_id == account_id and c.status in IN_FLIGHT_TASK_STATUSES
                 }
             )
 
     def pause_running_for_account(self, account_id: str, notice: str) -> list[str]:
-        """Mark this account's running tasks/missions paused for user handoff (in memory)."""
+        """Mark this account's in-flight tasks/missions paused for user handoff (in memory)."""
         paused: list[str] = []
         with self._lock:
             for cap in self._tasks.values():
-                if cap.account_id != account_id or cap.status != "running":
+                if cap.account_id != account_id or cap.status not in IN_FLIGHT_TASK_STATUSES:
                     continue
                 cap.status = "paused"
                 cap.metadata["paused_by_user"] = "1"
@@ -680,20 +1025,44 @@ class ToolDispatcher:
         self._apply_lock = asyncio.Lock()
         self.availability_checker: Callable[[], tuple[bool, str]] | None = None
         self._last_tool_call_at: dict[str, float] = self.task_store._last_tool_call_at
-        self.on_tool_activity: Callable[[str | None, str, bool], None] | None = None
+        self.on_tool_activity: Callable[..., None] | None = None
 
     def last_tool_call_at(self, task_id: str) -> float | None:
         """Return monotonic timestamp of the most recent tool call for task_id (if any)."""
         return self._last_tool_call_at.get(str(task_id))
 
-    def _resolve_task_id(self, task_id: Any, worker_slot: str | None = None) -> str | None:
-        """Auto-associate an omitted task_id with the worker's running task (or sole running task)."""
+    def _emit_tool_activity(
+        self,
+        account_id: str | None,
+        project_id: str,
+        task_id: str | None,
+        task_completed: bool,
+    ) -> None:
+        cb = self.on_tool_activity
+        if cb is None:
+            return
+        with contextlib.suppress(Exception):
+            try:
+                cb(account_id, project_id, task_id, task_completed)
+            except TypeError:
+                cb(account_id, project_id, task_completed)
+
+    def _resolve_task_id(
+        self,
+        task_id: Any,
+        worker_slot: str | None = None,
+        mcp_session_id: str | None = None,
+    ) -> str | None:
+        """Resolve omitted task_id via Mcp-Session-Id affinity first, then unambiguous slot/sole task."""
         if task_id is not None and str(task_id).strip():
-            return str(task_id)
-        running = self.task_store.running_tasks()
+            return str(task_id).strip()
+        bound = self.task_store.resolve_task_by_session(mcp_session_id)
+        if bound:
+            return bound
+        running = [c for c in self.task_store.running_tasks() if c.status == "running"]
         if worker_slot:
             matched = [c for c in running if c.account_id == worker_slot]
-            return matched[0].task_id if matched else None
+            return matched[0].task_id if len(matched) == 1 else None
         if len(running) == 1:
             return running[0].task_id
         return None
@@ -781,24 +1150,194 @@ class ToolDispatcher:
         data["source_truncated"] = source_truncated
         return data
 
+    async def _exec_list_tree_op(
+        self, be: ExecutionBackend, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        entries = await be.list_tree(
+            args.get("path", "."),
+            max_depth=int(args.get("max_depth", 3)),
+            max_entries=int(args.get("max_entries", 200)),
+            include_hidden=bool(args.get("include_hidden", False)),
+        )
+        return {
+            "entries": [{"path": e.path, "kind": e.kind, "size": e.size} for e in entries],
+            "count": len(entries),
+        }
+
+    async def _exec_search_code_op(
+        self, be: ExecutionBackend, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        query = str(args.get("query") or "")
+        if not query:
+            raise ValueError("search_code requires a non-empty 'query' string.")
+        kw: dict[str, Any] = {
+            "regex": bool(args.get("regex", False)),
+            "case_sensitive": bool(args.get("case_sensitive", False)),
+            "max_matches": int(args.get("max_matches", 50)),
+            "glob": args.get("glob"),
+        }
+        if isinstance(be, LocalBackend):
+            kw["context_lines"] = int(args.get("context_lines", 0))
+            kw["include_hidden"] = bool(args.get("include_hidden", False))
+        sr = await be.search_text(query, args.get("path", "."), **kw)
+        matches_out = []
+        for m in sr.matches:
+            row: dict[str, Any] = {"path": m.path, "line": m.line, "text": m.text}
+            if m.context_before:
+                row["context_before"] = m.context_before
+            if m.context_after:
+                row["context_after"] = m.context_after
+            matches_out.append(row)
+        return {
+            "query": sr.query,
+            "matches": matches_out,
+            "truncated": sr.truncated,
+            "scanned_files": sr.scanned_files,
+        }
+
+    async def _exec_git_status_diff_op(
+        self, be: ExecutionBackend, args: dict[str, Any], *, diff_cap: int = 4096
+    ) -> dict[str, Any]:
+        cwd = args.get("cwd")
+        st = await be.exec_command("git status --short --branch", cwd=cwd, timeout_s=20.0)
+        payload: dict[str, Any] = {
+            "exit_code": st.exit_code,
+            "status": self.compactor.compact(st.stdout, max_bytes=min(3072, diff_cap)).text,
+            "stderr": st.stderr,
+        }
+        if args.get("include_diff", True):
+            cmd = "git diff --stat" if args.get("stat_only", False) else "git diff"
+            df = await be.exec_command(cmd, cwd=cwd, timeout_s=20.0)
+            payload["diff"] = self.compactor.compact(df.stdout, max_bytes=max(256, diff_cap)).text
+        return payload
+
+    async def _batch_workspace_ops(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Execute up to 12 read-only workspace sub-operations under a shared byte budget."""
+        ops = args.get("ops")
+        if not isinstance(ops, list) or not ops:
+            raise ValueError("batch_workspace_ops requires a non-empty 'ops' list.")
+        if len(ops) > 12:
+            raise ValueError("batch_workspace_ops accepts at most 12 sub-operations per call.")
+        allowed_ops = {"list_tree", "search_code", "read_file", "git_status_diff"}
+        for item in ops:
+            if not isinstance(item, dict) or str(item.get("op") or "") not in allowed_ops:
+                raise ValueError(
+                    f"Unsupported batch_workspace_ops sub-operation; allowed: {sorted(allowed_ops)}."
+                )
+
+        default_bid = args.get("backend_id")
+        remaining = max(256, min(32768, int(args.get("max_bytes", 16384))))
+        results: list[dict[str, Any]] = []
+        any_truncated = False
+
+        for idx, item in enumerate(ops):
+            op_kind = str(item["op"])
+            if remaining <= 0:
+                results.append(
+                    {
+                        "index": idx,
+                        "op": op_kind,
+                        "skipped": True,
+                        "reason": "shared byte budget exhausted",
+                    }
+                )
+                any_truncated = True
+                continue
+            pending = max(1, len(ops) - idx)
+            per_budget = min(remaining, max(1024, remaining // pending))
+            if item.get("max_bytes") is not None:
+                per_budget = min(remaining, max(256, int(item["max_bytes"])))
+            try:
+                _, be = self._get_backend(item.get("backend_id") or default_bid)
+                if op_kind == "list_tree":
+                    sub = dict(item)
+                    if "max_entries" not in sub:
+                        sub["max_entries"] = max(20, min(200, per_budget // 48))
+                    data = await self._exec_list_tree_op(be, sub)
+                elif op_kind == "search_code":
+                    sub = dict(item)
+                    if "max_matches" not in sub:
+                        sub["max_matches"] = max(10, min(50, per_budget // 120))
+                    data = await self._exec_search_code_op(be, sub)
+                elif op_kind == "read_file":
+                    path = str(item.get("path") or "").strip()
+                    if not path:
+                        raise ValueError("read_file sub-operation requires 'path'.")
+                    mode = str(item.get("mode") or "text").lower()
+                    if mode == "outline":
+                        data = await self._read_outline(
+                            be, path, int(item.get("max_symbols") or 120)
+                        )
+                    else:
+                        sub = dict(item)
+                        sub["max_bytes"] = max(256, per_budget)
+                        data = await self._read_text_file(be, path, sub)
+                else:
+                    data = await self._exec_git_status_diff_op(
+                        be, item, diff_cap=max(512, per_budget)
+                    )
+                row: dict[str, Any] = {"index": idx, "op": op_kind, "ok": True, "result": data}
+                if data.get("truncated"):
+                    any_truncated = True
+            except Exception as exc:  # noqa: BLE001 - single sub-op error must not abort batch
+                row = {
+                    "index": idx,
+                    "op": op_kind,
+                    "ok": False,
+                    "error": redact_secrets(str(exc)),
+                }
+
+            encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(encoded) > remaining:
+                any_truncated = True
+                compacted = self.compactor.compact(
+                    encoded.decode("utf-8"), max_bytes=max(256, remaining)
+                )
+                row = {
+                    "index": idx,
+                    "op": op_kind,
+                    "ok": row.get("ok", True),
+                    "truncated": True,
+                    "compacted": compacted.text,
+                }
+                used = len(compacted.text.encode("utf-8"))
+            else:
+                used = len(encoded)
+            remaining = max(0, remaining - used)
+            results.append(row)
+
+        return {
+            "results": results,
+            "count": len(results),
+            "bytes_remaining": remaining,
+            "truncated": any_truncated,
+        }
+
     async def call_tool(
         self,
         name: str,
         arguments: dict[str, Any] | None = None,
         *,
         worker_slot: str | None = None,
+        mcp_session_id: str | None = None,
     ) -> dict[str, Any]:
         args = dict(arguments or {})
-        resolved_tid = self._resolve_task_id(args.get("task_id"), worker_slot)
+        resolved_tid = self._resolve_task_id(args.get("task_id"), worker_slot, mcp_session_id)
         if resolved_tid:
             self._last_tool_call_at[resolved_tid] = time.monotonic()
-            if self.on_tool_activity is not None and name != "get_pending_task":
-                with contextlib.suppress(Exception):
-                    cap_act = self.task_store.get_task(resolved_tid)
-                    if cap_act is not None:
-                        self.on_tool_activity(cap_act.account_id, cap_act.project_id, False)
-        if name in ("apply_changeset", "exec_command") and not args.get("task_id") and resolved_tid:
+            if name != "get_pending_task":
+                cap_act = self.task_store.get_task(resolved_tid)
+                if cap_act is not None:
+                    self._emit_tool_activity(
+                        cap_act.account_id, cap_act.project_id, cap_act.task_id, False
+                    )
+        if (
+            name in ("apply_changeset", "exec_command", "save_task_checkpoint")
+            and not args.get("task_id")
+            and resolved_tid
+        ):
             args["task_id"] = resolved_tid
+
         if name == "list_workspaces":
             return self._list_workspaces()
         if name == "read_file":
@@ -812,7 +1351,11 @@ class ToolDispatcher:
             if mode != "text":
                 raise ValueError("read_file mode must be 'text' or 'outline'.")
             if isinstance(be, LocalBackend) and Path(path).suffix.lower() in {
-                ".png", ".jpg", ".jpeg", ".gif", ".webp"
+                ".png",
+                ".jpg",
+                ".jpeg",
+                ".gif",
+                ".webp",
             }:
                 data, mime, digest = await be.read_image_file(path)
                 return {
@@ -826,59 +1369,15 @@ class ToolDispatcher:
             return await self._read_text_file(be, path, args)
         if name == "list_tree":
             _, be = self._get_backend(args.get("backend_id"))
-            entries = await be.list_tree(
-                args.get("path", "."),
-                max_depth=int(args.get("max_depth", 3)),
-                max_entries=int(args.get("max_entries", 200)),
-                include_hidden=bool(args.get("include_hidden", False)),
-            )
-            return {
-                "entries": [{"path": e.path, "kind": e.kind, "size": e.size} for e in entries],
-                "count": len(entries),
-            }
+            return await self._exec_list_tree_op(be, args)
         if name == "search_code":
             _, be = self._get_backend(args.get("backend_id"))
-            query = str(args.get("query") or "")
-            if not query:
-                raise ValueError("search_code requires a non-empty 'query' string.")
-            kw = {
-                "regex": bool(args.get("regex", False)),
-                "case_sensitive": bool(args.get("case_sensitive", False)),
-                "max_matches": int(args.get("max_matches", 50)),
-                "glob": args.get("glob"),
-            }
-            if isinstance(be, LocalBackend):
-                kw["context_lines"] = int(args.get("context_lines", 0))
-                kw["include_hidden"] = bool(args.get("include_hidden", False))
-            sr = await be.search_text(query, args.get("path", "."), **kw)
-            matches_out = []
-            for m in sr.matches:
-                row: dict[str, Any] = {"path": m.path, "line": m.line, "text": m.text}
-                if m.context_before:
-                    row["context_before"] = m.context_before
-                if m.context_after:
-                    row["context_after"] = m.context_after
-                matches_out.append(row)
-            return {
-                "query": sr.query,
-                "matches": matches_out,
-                "truncated": sr.truncated,
-                "scanned_files": sr.scanned_files,
-            }
+            return await self._exec_search_code_op(be, args)
         if name == "git_status_diff":
             _, be = self._get_backend(args.get("backend_id"))
-            cwd = args.get("cwd")
-            st = await be.exec_command("git status --short --branch", cwd=cwd, timeout_s=20.0)
-            payload: dict[str, Any] = {
-                "exit_code": st.exit_code,
-                "status": self.compactor.compact(st.stdout, max_bytes=3072).text,
-                "stderr": st.stderr,
-            }
-            if args.get("include_diff", True):
-                cmd = "git diff --stat" if args.get("stat_only", False) else "git diff"
-                df = await be.exec_command(cmd, cwd=cwd, timeout_s=20.0)
-                payload["diff"] = self.compactor.compact(df.stdout, max_bytes=4096).text
-            return payload
+            return await self._exec_git_status_diff_op(be, args)
+        if name == "batch_workspace_ops":
+            return await self._batch_workspace_ops(args)
         if name == "get_task_status":
             tid = str(args["task_id"])
             task = self.task_store.get_task(tid)
@@ -900,10 +1399,30 @@ class ToolDispatcher:
                 task_id=args.get("task_id"),
                 worker_slot=worker_slot,
                 claim=bool(args.get("claim", True)),
+                mcp_session_id=mcp_session_id,
+                checkpoint_note=args.get("checkpoint_note"),
             )
             if cap is None:
                 return {"has_task": False}
+            self._last_tool_call_at[cap.task_id] = time.monotonic()
             return {"has_task": True, "task": await self._hydrate_pending_task(cap)}
+        if name == "save_task_checkpoint":
+            tid_cp = str(args.get("task_id") or "").strip()
+            if not tid_cp:
+                raise ValueError(
+                    "save_task_checkpoint requires an active session or explicit 'task_id'."
+                )
+            next_steps = str(args.get("next_steps") or "").strip()
+            if not next_steps:
+                raise ValueError("save_task_checkpoint requires non-empty 'next_steps'.")
+            saved = self.task_store.save_checkpoint_note(tid_cp, next_steps)
+            if saved is None:
+                raise KeyError(f"Unknown task_id: {tid_cp!r}")
+            return {
+                "ok": True,
+                "task_id": tid_cp,
+                "handoff_note": saved.metadata.get("handoff_note", ""),
+            }
         if name == "apply_changeset":
             return await self._apply_changeset(args)
         if name == "exec_command":
@@ -941,7 +1460,33 @@ class ToolDispatcher:
         if name == "report_task_done":
             tid = str(args["task_id"])
             req_status = args.get("status", "completed")
+            summary_txt = str(args.get("summary", ""))
             cap = self.task_store.get_task(tid)
+            if (
+                req_status == "paused"
+                and cap is not None
+                and cap.metadata.get("paused_by_user") != "1"
+                and any(m.task_id == tid for m in self.task_store.list_missions())
+            ):
+                # Voluntary worker pause before per-turn budget exhaustion -> schedule fresh-tab relay
+                self.task_store.save_checkpoint_note(tid, summary_txt or "paused for fresh-tab relay")
+                with self.task_store._lock:
+                    cap.metadata["handoff_requested"] = "1"
+                    self.task_store._persist_task(cap)
+                self.task_store._emit_state_event(
+                    "task/handoff_requested",
+                    {
+                        "task_id": tid,
+                        "project_id": cap.project_id,
+                        "account_id": cap.account_id,
+                    },
+                )
+                return {
+                    "task_id": tid,
+                    "status": "handoff_scheduled",
+                    "handoff_note": cap.metadata.get("handoff_note", ""),
+                    "message": "Checkpoint saved; supervisor will continue in a fresh Temporary Chat tab.",
+                }
             if req_status == "completed" and cap is not None and cap.acceptance_command:
                 _, be_acc = self._get_backend(cap.backend_id)
                 vres = await be_acc.exec_command(cap.acceptance_command, timeout_s=180.0)
@@ -970,15 +1515,14 @@ class ToolDispatcher:
             receipt = self.task_store.complete_task(
                 tid,
                 status=req_status,
-                summary=str(args.get("summary", "")),
+                summary=summary_txt,
             )
-            if receipt.status == "completed" and self.on_tool_activity is not None:
-                with contextlib.suppress(Exception):
-                    cap_done = self.task_store.get_task(tid) or cap
-                    if cap_done is not None:
-                        self.on_tool_activity(
-                            cap_done.account_id, cap_done.project_id, True
-                        )
+            if receipt.status == "completed":
+                cap_done = self.task_store.get_task(tid) or cap
+                if cap_done is not None:
+                    self._emit_tool_activity(
+                        cap_done.account_id, cap_done.project_id, cap_done.task_id, True
+                    )
             return receipt.model_dump()
         if name == "dispatch_autonomous_mission":
             bid, _ = self._get_backend(args.get("backend_id"))
@@ -994,6 +1538,7 @@ class ToolDispatcher:
                             "with your own (host) quota. Delegation resumes after usage refreshes."
                         ),
                     }
+            exp_arg = args.get("expected_duration_s")
             rec = self.task_store.create_mission(
                 instructions=str(args["instructions"]),
                 backend_id=bid,
@@ -1001,6 +1546,8 @@ class ToolDispatcher:
                 title=str(args.get("title", "")),
                 context_files=list(args.get("context_files") or []),
                 task_weight=args.get("task_weight", "deep"),
+                execution_mode=args.get("execution_mode", "chat"),
+                expected_duration_s=float(exp_arg) if exp_arg is not None else None,
                 max_turns=int(args.get("max_turns", 12)),
                 acceptance_command=args.get("acceptance_command"),
                 scope_paths=list(args.get("scope_paths") or []),
@@ -1010,6 +1557,8 @@ class ToolDispatcher:
                 "task_id": rec.task_id,
                 "status": rec.status,
                 "backend_id": rec.backend_id,
+                "execution_mode": rec.execution_mode,
+                "expected_duration_s": rec.expected_duration_s,
                 "max_turns": rec.max_turns,
             }
         if name == "start_bg_task":
@@ -1080,8 +1629,13 @@ class ToolDispatcher:
             return None
 
     async def _hydrate_pending_task(self, cap: TaskCapsule) -> dict[str, Any]:
-        """Attach workspace roots, AST context outlines, progress, and completion gate (<=6 KB)."""
+        """Attach workspace roots, outlines, small-file snippets, baton progress, and hints (<=6 KB)."""
         data = cap.model_dump()
+        # Strip internal serialized baton blob from raw metadata to avoid duplicate bytes
+        meta = dict(data.get("metadata") or {})
+        raw_baton = meta.pop("handoff_baton", None)
+        data["metadata"] = meta
+
         be: ExecutionBackend | None = None
         bid = cap.backend_id
         try:
@@ -1115,36 +1669,119 @@ class ToolDispatcher:
                 ]
                 context_outlines.append({"path": str(rel), "symbols": syms})
 
-        progress_so_far: list[dict[str, str]] = []
+        progress_so_far: list[dict[str, Any]] = []
+        last_cmd_summary: dict[str, Any] | None = None
         ledger = self.task_store.get_existing_ledger(cap.task_id)
         if ledger is not None:
             progress_so_far = [
-                {"path": fc.path, "action": fc.action} for fc in ledger.changed_files()
+                {
+                    "path": fc.path,
+                    "action": fc.action,
+                    "post_sha256": fc.post_sha256,
+                }
+                for fc in ledger.changed_files()
             ]
+            if ledger._commands:
+                lc = ledger._commands[-1]
+                last_cmd_summary = {
+                    "command": lc.command,
+                    "exit_code": lc.exit_code,
+                    "timed_out": lc.timed_out,
+                    "stderr_excerpt": lc.stderr_excerpt[:240],
+                    "stdout_excerpt": lc.stdout_excerpt[:160],
+                }
+
+        handoff_baton: dict[str, Any] | None = None
+        if raw_baton:
+            with contextlib.suppress(json.JSONDecodeError):
+                parsed_baton = json.loads(raw_baton)
+                if isinstance(parsed_baton, dict):
+                    handoff_baton = parsed_baton
+        if handoff_baton is None and (
+            progress_so_far or last_cmd_summary or meta.get("handoff_note")
+        ):
+            handoff_baton = {
+                "changed_files": progress_so_far,
+                "last_command": last_cmd_summary,
+                "handoff_note": meta.get("handoff_note", ""),
+            }
 
         # Never touch instructions here: the 6144-byte budget only caps hydrated extras.
         data["workspace_roots"] = workspace_roots
         data["context_outlines"] = context_outlines
+        data["context_snippets"] = []
         data["progress_so_far"] = progress_so_far
+        if handoff_baton is not None:
+            data["handoff_baton"] = handoff_baton
         data["recent_project_digest"] = self.task_store.recent_completed_for_project(
             cap.project_id, limit=3
         )
+        data["execution_hint"] = WORKER_EXECUTION_HINT
         data["completion_gate"] = "运行验证命令确认 exit_code=0 后再调用 report_task_done"
 
         budget = 6144
 
         def _extras_size() -> int:
-            extras = {
+            extras: dict[str, Any] = {
                 "workspace_roots": data["workspace_roots"],
                 "context_outlines": data["context_outlines"],
+                "context_snippets": data["context_snippets"],
                 "progress_so_far": data["progress_so_far"],
                 "recent_project_digest": data["recent_project_digest"],
+                "execution_hint": data["execution_hint"],
+                "completion_gate": data["completion_gate"],
             }
+            if "handoff_baton" in data:
+                extras["handoff_baton"] = data["handoff_baton"]
             blob = json.dumps(extras, ensure_ascii=False, separators=(",", ":"))
             return len(blob.encode("utf-8"))
 
+        # Pre-hydrate first-screen snippets of small context_files when byte budget has headroom
+        if be is not None and cap.context_files:
+            base_overhead = min(
+                1400,
+                len(json.dumps(cap.instructions, ensure_ascii=False).encode("utf-8")) + 600,
+            )
+            snippet_ceiling = max(0, budget - base_overhead)
+            for rel in list(cap.context_files)[:6]:
+                avail = snippet_ceiling - _extras_size()
+                if avail < 384:
+                    break
+                piece: dict[str, Any] | None = None
+                with contextlib.suppress(Exception):
+                    piece = await self._read_text_file(
+                        be,
+                        str(rel),
+                        {
+                            "start_line": 1,
+                            "end_line": 45,
+                            "max_bytes": min(1536, avail),
+                            "show_line_numbers": True,
+                        },
+                    )
+                if not piece:
+                    continue
+                total_b = int(piece.get("total_bytes") or 0)
+                if total_b > 12288:
+                    continue
+                entry = {
+                    "path": str(rel),
+                    "sha256": piece.get("sha256"),
+                    "total_lines": piece.get("total_lines"),
+                    "truncated": bool(piece.get("truncated")),
+                    "content": piece.get("content", ""),
+                }
+                data["context_snippets"].append(entry)
+                if _extras_size() > snippet_ceiling or _extras_size() > budget:
+                    data["context_snippets"].pop()
+                    break
+
+        while data["context_snippets"] and _extras_size() > budget:
+            data["context_snippets"].pop()
         while data["context_outlines"] and _extras_size() > budget:
-            target = max(data["context_outlines"], key=lambda item: len(item.get("symbols") or []))
+            target = max(
+                data["context_outlines"], key=lambda item: len(item.get("symbols") or [])
+            )
             syms = target.get("symbols") or []
             if len(syms) > 8:
                 target["symbols"] = syms[: max(8, len(syms) // 2)]
@@ -1172,7 +1809,13 @@ class ToolDispatcher:
                 results.append({"error": "Each files item requires 'path'."})
                 continue
             if remaining <= 0:
-                results.append({"path": item["path"], "skipped": True, "reason": "shared byte budget exhausted"})
+                results.append(
+                    {
+                        "path": item["path"],
+                        "skipped": True,
+                        "reason": "shared byte budget exhausted",
+                    }
+                )
                 any_truncated = True
                 continue
             pending = max(1, len(files[:20]) - idx)
@@ -1292,7 +1935,7 @@ class ToolDispatcher:
         backend: ExecutionBackend,
         target_paths: list[str],
     ) -> None:
-        """Enforce task scope_paths allowlist and mutual exclusion across running tasks."""
+        """Enforce task scope_paths allowlist and mutual exclusion across in-flight tasks."""
         task = self.task_store.get_task(task_id) if task_id else None
         if task is None and task_id:
             rec = self.task_store.get_mission(task_id)

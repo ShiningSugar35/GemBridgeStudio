@@ -1,4 +1,4 @@
-"""FastAPI Web Console REST/WS API, 10-item plain-language Doctor, and lifespan wiring."""
+"""FastAPI Web Console REST/WS API, structured Flight Logs, Doctor, and lifespan wiring."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -27,7 +27,11 @@ from gembridge.backends import (
     discover_wsl_distros,
     parse_ssh_config,
 )
-from gembridge.browser import BrowserEnvironmentResolver, MultiAccountWorkerPool
+from gembridge.browser import (
+    BrowserEnvironmentResolver,
+    MultiAccountWorkerPool,
+    is_valid_custom_model_input,
+)
 from gembridge.browser.account_lifecycle import pause_account, resume_account
 from gembridge.browser.login_session import AccountLoginManager
 from gembridge.browser.usage import UsageSnapshot
@@ -46,6 +50,7 @@ from gembridge.core.models import (
     PermissionMode,
     TunnelConfig,
 )
+from gembridge.core.security import redact_secrets
 from gembridge.core.snapshots import CASSnapshotStore
 from gembridge.core.updater import AppUpdater
 from gembridge.gateway.auth import generate_capability_key
@@ -73,6 +78,10 @@ class PermissionUpdateRequest(BaseModel):
     mode: PermissionMode
 
 
+class SessionLimitUpdateRequest(BaseModel):
+    unlocked: bool
+
+
 class AccountCreateRequest(BaseModel):
     account_id: str | None = None
     label: str = ""
@@ -86,7 +95,6 @@ class VisibilityToggleRequest(BaseModel):
 class ModelModeUpdateRequest(BaseModel):
     model_mode: ModelSelectionMode
     custom_model_label: str | None = None
-    custom_thinking_tier: str | None = None
 
 
 class EnvironmentTestRequest(BaseModel):
@@ -200,6 +208,122 @@ def _collect_snapshots(hub: GemBridgeHub, cas_max_bytes: int) -> list[dict[str, 
     return items
 
 
+def _clip_chars(text: str, limit: int = 300) -> str:
+    clean = redact_secrets(str(text or "")).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)] + "…"
+
+
+def format_flight_log_item(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a raw FlightRecorder JSONL entry into a structured UI log card row."""
+    ev = str(raw.get("event") or "system")
+    ts = str(raw.get("ts") or "")
+    data = raw.get("data")
+    d_obj = data if isinstance(data, dict) else {"value": data}
+
+    badge = "系统"
+    tone = "system"
+    category = "system"
+    is_error = False
+    summary = ev
+
+    tid = str(d_obj.get("task_id") or "")
+    acct = str(d_obj.get("account_id") or d_obj.get("worker_slot") or "")
+    title = str(d_obj.get("title") or "").strip()
+
+    if ev == "task/enqueued":
+        badge, tone, category = "派发", "dispatch", "task"
+        mode = str(d_obj.get("execution_mode") or "chat")
+        summary = f"#{tid} 入队 · {title or d_obj.get('project_id') or 'default'} ({mode})"
+    elif ev == "task/dispatched":
+        badge, tone, category = "派发", "dispatch", "task"
+        summary = f"#{tid} 已派发至 {acct or 'worker'} · {title or d_obj.get('project_id') or ''}".rstrip(" ·")
+    elif ev == "task/claimed":
+        badge, tone, category = "认领", "claim", "task"
+        summary = f"#{tid} 已认领握手 ({acct or 'MCP'})"
+    elif ev in ("task/handoff", "task/checkpoint", "task/handoff_requested"):
+        badge, tone, category = "接力", "handoff", "task"
+        if ev == "task/handoff":
+            cnt = int(d_obj.get("changed_files_count") or 0)
+            summary = f"#{tid} 换新页接力（已固化 {cnt} 个变更文件）"
+        elif ev == "task/handoff_requested":
+            summary = f"#{tid} Worker 主动请求换新页接力"
+        else:
+            summary = f"#{tid} 记录检查点：{d_obj.get('note') or ''}".rstrip("：")
+    elif ev == "task/completed":
+        badge, tone, category = "完成", "ok", "task"
+        fc = int(d_obj.get("files_changed") or 0)
+        summary = f"#{tid} 任务完成（变更 {fc} 个文件）"
+    elif ev == "task/failed":
+        badge, tone, category, is_error = "失败", "error", "task", True
+        st = str(d_obj.get("status") or "failed")
+        msg = str(d_obj.get("summary") or d_obj.get("action") or "").strip()
+        summary = f"#{tid} 状态={st}" + (f" · {msg}" if msg else "")
+    elif ev == "tools/call":
+        badge, tone, category = "工具", "tool", "tool"
+        tname = str(d_obj.get("tool") or "tool")
+        targs = d_obj.get("arguments") if isinstance(d_obj.get("arguments"), dict) else {}
+        hint = ""
+        if targs.get("path"):
+            hint = f" · {targs['path']}"
+        elif targs.get("query"):
+            hint = f" · query={targs['query']}"
+        elif targs.get("command"):
+            hint = f" · {str(targs['command'])[:60]}"
+        elif isinstance(targs.get("ops"), list):
+            hint = f" · {len(targs['ops'])} 个批处理子操作"
+        elif isinstance(targs.get("files"), list):
+            hint = f" · {len(targs['files'])} 个文件"
+        elif targs.get("task_id"):
+            hint = f" · #{targs['task_id']}"
+        summary = f"{tname}{hint}"
+    elif ev == "tools/error":
+        badge, tone, category, is_error = "失败", "error", "tool", True
+        tname = str(d_obj.get("tool") or "tool")
+        err = str(d_obj.get("error") or "执行异常")
+        summary = f"{tname} 异常 · {err}"
+    elif ev == "account/model_applied":
+        badge, tone, category = "系统", "system", "system"
+        mm = str(d_obj.get("model_mode") or "auto")
+        matched = d_obj.get("matched_model")
+        summary = (
+            f"账号 {acct} 已应用模型：{matched}"
+            if (mm == "custom" and matched)
+            else f"账号 {acct} 切换为 Auto 默认模型"
+        )
+    elif ev == "tunnel/started":
+        badge, tone, category = "系统", "system", "system"
+        url = str(d_obj.get("public_url") or d_obj.get("mode") or "")
+        summary = f"公网隧道已启动 · {url}"
+    elif ev == "tunnel/stopped":
+        badge, tone, category = "系统", "system", "system"
+        summary = f"公网隧道已停止（{d_obj.get('mode') or ''}）"
+    elif ev == "tunnel/error":
+        badge, tone, category, is_error = "失败", "error", "system", True
+        summary = f"公网隧道启动失败 · {d_obj.get('error') or d_obj.get('mode') or ''}"
+    elif ev == "config/session_limit":
+        badge, tone, category = "系统", "system", "system"
+        unlocked = bool(d_obj.get("unlocked"))
+        summary = (
+            "已解除单项目单会话限制（单账号最多 5 并发）"
+            if unlocked
+            else "已恢复单项目单会话限制"
+        )
+
+    detail_raw = json.dumps(d_obj, ensure_ascii=False, separators=(", ", ": "))
+    return {
+        "ts": ts,
+        "event": ev,
+        "category": category,
+        "is_error": is_error,
+        "badge": badge,
+        "badge_tone": tone,
+        "summary": _clip_chars(summary, 140),
+        "detail": _clip_chars(detail_raw, 300),
+    }
+
+
 def _redact_tunnel_config(cfg: TunnelConfig) -> dict[str, Any]:
     """Return tunnel config without exposing stored plaintext secrets over GET."""
     return {
@@ -225,7 +349,7 @@ async def _probe_ssh_tcp(host: str, port: int, timeout_s: float = 3.0) -> tuple[
             timeout=timeout_s,
         )
         banner = ""
-        with contextlib.suppress(TimeoutError, OSError):
+        with contextlib.suppress(asyncio.TimeoutError, TimeoutError, OSError):
             line = await asyncio.wait_for(reader.readline(), timeout=1.0)
             banner = line.decode("utf-8", errors="replace").strip()
         writer.close()
@@ -234,7 +358,7 @@ async def _probe_ssh_tcp(host: str, port: int, timeout_s: float = 3.0) -> tuple[
         if banner.startswith("SSH-"):
             return True, f"SSH 握手可达（{banner[:48]}）"
         return True, f"TCP 端口可达（{host}:{port}）"
-    except TimeoutError:
+    except (asyncio.TimeoutError, TimeoutError):
         return False, f"连接超时（{host}:{port}）"
     except OSError as exc:
         return False, f"无法连接 {host}:{port}：{exc}"
@@ -253,8 +377,7 @@ def run_doctor_checks(
     res = resolver or BrowserEnvironmentResolver()
     checks: list[dict[str, Any]] = []
 
-    # 1. Python runtime
-    py_ok = sys.version_info >= (3, 11)
+    py_ok = sys.version_info >= (3, 10)
     checks.append(
         {
             "id": "python_env",
@@ -265,7 +388,6 @@ def run_doctor_checks(
         }
     )
 
-    # 2. Local Gateway loopback
     checks.append(
         {
             "id": "gateway_loopback",
@@ -276,7 +398,6 @@ def run_doctor_checks(
         }
     )
 
-    # 3. Workspace roots readability/writability
     missing_roots: list[str] = []
     for be in hub.backends.values():
         if isinstance(be, LocalBackend):
@@ -293,7 +414,6 @@ def run_doctor_checks(
         }
     )
 
-    # 4. CAS snapshot storage
     cas_bytes = 0
     for be in hub.backends.values():
         if isinstance(be, LocalBackend):
@@ -313,7 +433,6 @@ def run_doctor_checks(
         }
     )
 
-    # 5. Browser discovery
     browser = res.pick_best_browser()
     checks.append(
         {
@@ -329,7 +448,6 @@ def run_doctor_checks(
         }
     )
 
-    # 6. Writable profile/cache storage root
     storage_root = res.select_storage_root()
     checks.append(
         {
@@ -341,7 +459,6 @@ def run_doctor_checks(
         }
     )
 
-    # 7. Background isolation capability
     iso_label = "Windows 原生后台隔离桌面" if sys.platform == "win32" else "Linux Xvfb 虚拟显示隔离"
     checks.append(
         {
@@ -353,7 +470,6 @@ def run_doctor_checks(
         }
     )
 
-    # 8. Tunnel binary & status
     t_mode = config.tunnel.mode
     bin_name = "ngrok" if t_mode == "ngrok" else "cloudflared"
     t_bin = resolve_tunnel_binary(bin_name)
@@ -363,18 +479,16 @@ def run_doctor_checks(
         "cloudflare_named": "cloudflare 固定地址",
         "ngrok": "ngrok 静态地址",
     }.get(t_mode, t_mode)
-    t_detail = f"当前走：{t_label}"
     checks.append(
         {
             "id": "tunnel_status",
             "title": "公网 HTTPS 隧道",
             "status": "ok" if (t_bin or t_running) else "warn",
-            "detail": t_detail,
+            "detail": f"当前走：{t_label}",
             "fix_action": None,
         }
     )
 
-    # 9. Multi-account Gemini worker pool (display count ignores usage by design)
     usable_now = connected_account_count(worker_pool) if worker_pool is not None else 0
     checks.append(
         {
@@ -386,7 +500,6 @@ def run_doctor_checks(
         }
     )
 
-    # 10. Antigravity plugin integration
     plugin_override = (
         Path(config.plugin_dir)
         if config.plugin_dir
@@ -436,6 +549,10 @@ def attach_ui(
 
     res = resolver or BrowserEnvironmentResolver()
     pool = worker_pool or MultiAccountWorkerPool(resolver=res, app_names=[runtime_cfg.app_name])
+    pool.set_session_limit_policy(
+        unlocked=runtime_cfg.unlock_single_project_session_limit,
+        max_tabs=runtime_cfg.max_concurrent_tabs_per_account,
+    )
     t_mgr = tunnel_manager or TunnelManager(
         f"http://{runtime_cfg.listen_host}:{runtime_cfg.listen_port}",
         config=runtime_cfg.tunnel,
@@ -443,6 +560,20 @@ def attach_ui(
 
     t_mgr.instance_id_provider = lambda: hub.instance_id
     initial_port = runtime_cfg.listen_port
+
+    def _mark_shutting_down() -> None:
+        app.state.shutting_down = True
+        ev = getattr(app.state, "shutdown_event", None)
+        loop = getattr(app.state, "event_loop", None)
+        if ev is not None:
+            if loop is not None and loop.is_running():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(ev.set)
+            else:
+                with contextlib.suppress(Exception):
+                    ev.set()
+
+    app.state.mark_shutting_down = _mark_shutting_down
 
     if antigravity_home is None:
         plugin_target = (
@@ -458,7 +589,6 @@ def attach_ui(
 
                 ensure_plugin_junction(legacy_link, plugin_target)
 
-    # Hydrate persisted usage snapshots (login state is probed live, never trusted stale).
     for acct_cfg in runtime_cfg.accounts:
         slot = pool.slots.get(acct_cfg.account_id)
         if slot is None:
@@ -501,6 +631,7 @@ def attach_ui(
 
     def _serialize_accounts() -> list[dict[str, Any]]:
         public_base = _public_base()
+        counts = hub.task_store.running_task_counts()
         out: list[dict[str, Any]] = []
         for s in pool.slots.values():
             wkey = hub.auth.ensure_worker_key(s.config.account_id)
@@ -516,6 +647,7 @@ def attach_ui(
                     "usable": slot_is_connected(s),
                     "paused": s.paused,
                     "active_projects": hub.task_store.running_project_count(s.config.account_id),
+                    "active_tasks": counts.get(s.config.account_id, 0),
                     "cdp_port": s.cdp_port,
                     "profile_dir": str(s.profile_dir),
                     "hibernated": s.hibernated,
@@ -524,11 +656,9 @@ def attach_ui(
                     "worker_mcp_url": f"{public_base}/mcp/worker-{s.config.account_id}/{wkey}",
                     "model_mode": s.config.model_mode,
                     "custom_model_label": s.config.custom_model_label,
-                    "custom_thinking_tier": s.config.custom_thinking_tier,
                     "open_tabs": len(s.tabs),
                     "discovered_models": [
-                        {"label": m.label, "thinking_tiers": m.thinking_tiers}
-                        for m in (caps.models if caps else [])
+                        {"label": m.label} for m in (caps.models if caps else [])
                     ],
                 }
             )
@@ -542,6 +672,10 @@ def attach_ui(
             "app_name": runtime_cfg.app_name,
             "version": __version__,
             "permission_mode": runtime_cfg.permission_mode,
+            "unlock_single_project_session_limit": bool(
+                pool.unlock_single_project_session_limit
+            ),
+            "max_concurrent_tabs_per_account": int(pool.max_concurrent_tabs_per_account),
             "hub_url": f"{public_base}/mcp/hub/{hub.auth.hub_key}",
             "mcp_url": f"{public_base}/mcp",
             "direct_url": f"{public_base}/mcp/{hub.auth.hub_key}",
@@ -572,6 +706,7 @@ def attach_ui(
                     "title": t.title,
                     "path": _task_path(t),
                     "account_id": t.account_id,
+                    "status": t.status,
                 }
                 for t in running
             ],
@@ -648,13 +783,12 @@ def attach_ui(
         return aid
 
     login_mgr = AccountLoginManager(pool, on_completed=_complete_login)
-    AppState = app.state
 
     def _persist_all_account_states() -> None:
         _persist_account_states()
         _save_cfg()
 
-    AppState.persist_accounts = _persist_all_account_states
+    app.state.persist_accounts = _persist_all_account_states
 
     @router.get("/")
     async def console_index() -> FileResponse:
@@ -663,6 +797,52 @@ def attach_ui(
     @router.get("/api/overview")
     async def api_overview() -> dict[str, Any]:
         return _overview_payload()
+
+    @router.post("/api/config/session-limit")
+    async def api_set_session_limit(body: SessionLimitUpdateRequest) -> dict[str, Any]:
+        runtime_cfg.unlock_single_project_session_limit = bool(body.unlocked)
+        pool.set_session_limit_policy(
+            unlocked=body.unlocked,
+            max_tabs=runtime_cfg.max_concurrent_tabs_per_account,
+        )
+        _save_cfg()
+        hub.record_event(
+            "config/session_limit",
+            {
+                "unlocked": runtime_cfg.unlock_single_project_session_limit,
+                "max_concurrent_tabs_per_account": runtime_cfg.max_concurrent_tabs_per_account,
+            },
+        )
+        sched = getattr(app.state, "scheduler", None)
+        if sched is not None:
+            sched.notify()
+        return {
+            "unlock_single_project_session_limit": runtime_cfg.unlock_single_project_session_limit,
+            "max_concurrent_tabs_per_account": runtime_cfg.max_concurrent_tabs_per_account,
+        }
+
+    @router.get("/api/logs")
+    async def api_logs(
+        limit: int = Query(default=150, ge=1, le=500),
+        category: str = Query(default="all"),
+    ) -> dict[str, Any]:
+        cat = (category or "all").strip().lower()
+        if hub.flight is None:
+            return {"logs": [], "count": 0, "category": cat}
+        raw_items = hub.flight.tail(limit=min(500, max(limit * 3, 150)))
+        formatted: list[dict[str, Any]] = []
+        for entry in raw_items:
+            row = format_flight_log_item(entry)
+            if cat == "task" and row["category"] != "task":
+                continue
+            if cat == "tool" and row["category"] != "tool":
+                continue
+            if cat == "error" and not row["is_error"]:
+                continue
+            formatted.append(row)
+            if len(formatted) >= limit:
+                break
+        return {"logs": formatted, "count": len(formatted), "category": cat}
 
     @router.get("/api/update/status")
     async def api_update_status() -> dict[str, Any]:
@@ -689,9 +869,10 @@ def attach_ui(
                 await updater.install()
                 control = getattr(app.state, "control", None)
                 if control is not None:
+                    _mark_shutting_down()
                     await asyncio.sleep(0.8)
                     control.request_shutdown()
-            except Exception:  # noqa: BLE001 - status already records the failure
+            except Exception:  # noqa: BLE001
                 return
 
         asyncio.create_task(_run_install(), name="gembridge-update-install")
@@ -908,7 +1089,6 @@ def attach_ui(
 
     @router.post("/api/config/listen")
     async def api_set_listen_port(body: ListenUpdateRequest) -> dict[str, Any]:
-        """Persist the gateway port (e.g. 8786 for an existing system cloudflared); needs restart."""
         runtime_cfg.listen_port = body.port
         runtime_cfg.listen_port_locked = True
         _save_cfg()
@@ -928,24 +1108,24 @@ def attach_ui(
 
     @router.post("/api/system/restart")
     async def api_system_restart(body: RestartRequest) -> dict[str, Any]:
-        """Restart this process so a changed port (or any config) takes effect."""
+        """Mark shutting down (/health 503 + WS wake), spawn successor, then stop Uvicorn."""
         control = getattr(app.state, "control", None)
         if control is None:
             raise HTTPException(
                 status_code=503,
-                detail="当前运行方式不支持在线重启，请关闭后重新双击『启动 GemBridge.bat』。",
+                detail="当前运行方式不支持在线重启，请关闭后重新打开 GemBridge.exe。",
             )
+        _mark_shutting_down()
         try:
             control.spawn_successor(open_browser=body.open_browser)
         except OSError as exc:
+            app.state.shutting_down = False
             raise HTTPException(status_code=500, detail=f"无法启动新进程：{exc}") from exc
-        # Let this response flush before the old process starts shutting down.
-        asyncio.get_running_loop().call_later(0.4, control.request_shutdown)
+        asyncio.get_running_loop().call_later(0.25, control.request_shutdown)
         return {"restarting": True, "url": _next_console_url(), "from_port": initial_port}
 
     @router.post("/api/system/show")
     async def api_system_show() -> dict[str, Any]:
-        """Bring an existing native desktop window to the foreground."""
         control = getattr(app.state, "control", None)
         if control is not None and control.request_show():
             return {"shown": True}
@@ -956,7 +1136,8 @@ def attach_ui(
         control = getattr(app.state, "control", None)
         if control is None:
             raise HTTPException(status_code=503, detail="当前运行方式不支持在线退出。")
-        asyncio.get_running_loop().call_later(0.4, control.request_shutdown)
+        _mark_shutting_down()
+        asyncio.get_running_loop().call_later(0.25, control.request_shutdown)
         return {"shutting_down": True}
 
     @router.get("/api/tunnel/status")
@@ -978,7 +1159,6 @@ def attach_ui(
 
     @router.post("/api/tunnel/configure")
     async def api_tunnel_configure(body: TunnelConfig) -> dict[str, Any]:
-        # Keep previously saved token when user saves domain/flags without re-entering password box
         prev = runtime_cfg.tunnel
         if body.mode == prev.mode:
             if not body.token and prev.token:
@@ -997,6 +1177,15 @@ def attach_ui(
     @router.post("/api/tunnel/start")
     async def api_tunnel_start() -> dict[str, Any]:
         st = await t_mgr.start(runtime_cfg.tunnel)
+        hub.record_event(
+            "tunnel/started" if st.running else "tunnel/error",
+            {
+                "mode": st.mode,
+                "running": st.running,
+                "public_url": st.public_url,
+                "error": st.error,
+            },
+        )
         return {
             "mode": st.mode,
             "running": st.running,
@@ -1009,6 +1198,7 @@ def attach_ui(
     @router.post("/api/tunnel/stop")
     async def api_tunnel_stop() -> dict[str, Any]:
         await t_mgr.stop()
+        hub.record_event("tunnel/stopped", {"mode": runtime_cfg.tunnel.mode})
         return {"running": False, "mode": runtime_cfg.tunnel.mode}
 
     @router.get("/api/accounts")
@@ -1124,17 +1314,76 @@ def attach_ui(
         slot = pool.slots.get(account_id)
         if slot is None:
             raise HTTPException(status_code=404, detail=f"Account not found: {account_id}")
-        if body.model_mode == "custom" and not body.custom_model_label:
-            raise HTTPException(status_code=400, detail="Custom 模式必须明确选择模型。")
-        slot.config.model_mode = body.model_mode
-        slot.config.custom_model_label = body.custom_model_label
-        slot.config.custom_thinking_tier = body.custom_thinking_tier
+
+        if body.model_mode == "auto":
+            slot.config.model_mode = "auto"
+            slot.config.custom_model_label = None
+            _sync_account_cfg(slot.config)
+            hub.record_event(
+                "account/model_applied",
+                {"account_id": account_id, "model_mode": "auto", "matched_model": None},
+            )
+            return {
+                "account_id": account_id,
+                "model_mode": "auto",
+                "custom_model_label": None,
+                "matched": True,
+            }
+
+        raw_query = (body.custom_model_label or "").strip()
+        if not raw_query or not is_valid_custom_model_input(raw_query):
+            raise HTTPException(
+                status_code=400,
+                detail="Custom 模型名称仅允许英文字母和数字（如 Helium、4Carbon）。",
+            )
+
+        # Silent background wake ONLY (visible=False) — never pop up a foreground browser window!
+        try:
+            slot = await pool.ensure_started(account_id, visible=False)
+        except (RuntimeError, TimeoutError, OSError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"无法在后台静默启动账号浏览器：{exc}",
+            ) from exc
+
+        assert slot.cdp_client is not None
+        async with slot.ui_lock:
+            page_sid = await slot.cdp_client.ensure_page_session()
+            await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
+            res = await slot.cdp_client.apply_custom_model(raw_query, session_id=page_sid)
+
+        if res.get("account_email") and not slot.config.email:
+            slot.config.email = str(res["account_email"])
+        candidates = [str(c) for c in (res.get("candidates") or []) if str(c).strip()]
+        matched_label = res.get("matched_label")
+        if not res.get("ok") or not matched_label:
+            hint = "、".join(candidates[:8]) if candidates else "暂无候选（请确认该账号已登录 Gemini）"
+            raise HTTPException(
+                status_code=400,
+                detail=f"未匹配到模型 {raw_query}，当前可用候选：{hint}",
+            )
+
+        slot.config.model_mode = "custom"
+        slot.config.custom_model_label = str(matched_label)
         _sync_account_cfg(slot.config)
+        hub.record_event(
+            "account/model_applied",
+            {
+                "account_id": account_id,
+                "model_mode": "custom",
+                "query": raw_query,
+                "matched_model": str(matched_label),
+            },
+        )
         return {
             "account_id": account_id,
-            "model_mode": slot.config.model_mode,
+            "model_mode": "custom",
             "custom_model_label": slot.config.custom_model_label,
-            "custom_thinking_tier": slot.config.custom_thinking_tier,
+            "matched": True,
+            "matched_label": slot.config.custom_model_label,
+            "matched_model": slot.config.custom_model_label,
+            "message": f"已应用模型：{slot.config.custom_model_label}",
+            "candidates": candidates,
         }
 
     @router.post("/api/accounts/{account_id}/visibility")
@@ -1165,31 +1414,6 @@ def attach_ui(
                 if body.visible
                 else "已保存登录态并收回后台隔离桌面运行。"
             ),
-        }
-
-    @router.post("/api/accounts/{account_id}/discover-models")
-    async def api_discover_models(account_id: str) -> dict[str, Any]:
-        slot = pool.slots.get(account_id)
-        if slot is None:
-            raise HTTPException(status_code=404, detail=f"Account not found: {account_id}")
-        if slot.cdp_client is None or slot.hibernated:
-            try:
-                slot = await pool.ensure_started(account_id, visible=False)
-            except (RuntimeError, TimeoutError, OSError) as exc:
-                return {"account_id": account_id, "models": [], "note": f"未能启动浏览器探测：{exc}"}
-        assert slot.cdp_client is not None
-        page_sid = await slot.cdp_client.ensure_page_session()
-        caps = await slot.cdp_client.discover_account_models(session_id=page_sid)
-        slot.capabilities = caps
-        if caps.account_email and not slot.config.email:
-            slot.config.email = caps.account_email
-            _sync_account_cfg(slot.config)
-        return {
-            "account_id": account_id,
-            "email": slot.config.email,
-            "models": [
-                {"label": m.label, "thinking_tiers": m.thinking_tiers} for m in caps.models
-            ],
         }
 
     @router.get("/api/snapshots")
@@ -1226,7 +1450,6 @@ def attach_ui(
         return gb_paths.plugin_dir()
 
     def _sync_plugin_mcp_config() -> None:
-        """Keep installed Antigravity plugin mcp_config.json aligned with port/hub_key."""
         if antigravity_home is not None:
             return
         with contextlib.suppress(Exception):
@@ -1249,7 +1472,6 @@ def attach_ui(
             with contextlib.suppress(OSError):
                 if link.exists() and link.resolve() == target.resolve():
                     return
-            # Junction may be broken (target moved/deleted): still remove the link itself first.
             link.rmdir()
         elif link.is_symlink():
             with contextlib.suppress(OSError):
@@ -1329,8 +1551,6 @@ def attach_ui(
             )
         migrated = False
         if new_dir in old_dir.parents:
-            # User picked the parent folder (e.g. ...\antigravity for ...\antigravity\gembridge):
-            # lift the plugin files one level up so the chosen folder becomes the plugin root.
             if new_dir != old_dir.parent:
                 raise HTTPException(
                     status_code=400,
@@ -1363,7 +1583,7 @@ def attach_ui(
                         status_code=400,
                         detail="目标目录非空，请选择空目录（或当前插件的上一级目录）。",
                     )
-                new_dir.rmdir()  # empty placeholder; shutil.move recreates it with plugin files
+                new_dir.rmdir()
             new_dir.parent.mkdir(parents=True, exist_ok=True)
             if old_dir.is_dir():
                 try:
@@ -1403,7 +1623,9 @@ def attach_ui(
             path.mkdir(parents=True, exist_ok=True)
             return {"ok": True, "fix_id": fix_id, "detail": f"已确保目录可写：{path}"}
         if fix_id == "ensure_default_account":
-            slot = pool.register_account(AccountSlotConfig(account_id="default", label="默认 Gemini 账号"))
+            slot = pool.register_account(
+                AccountSlotConfig(account_id="default", label="默认 Gemini 账号")
+            )
             hub.auth.ensure_worker_key("default")
             _sync_account_cfg(slot.config)
             return {
@@ -1455,17 +1677,37 @@ def attach_ui(
 
     @router.post("/api/integrations/uninstall")
     async def api_integrations_uninstall() -> dict[str, Any]:
-        return uninstall_antigravity_plugin(home_dir=antigravity_home, restore_backup=False, plugin_dir=_plugin_path())
+        return uninstall_antigravity_plugin(
+            home_dir=antigravity_home, restore_backup=False, plugin_dir=_plugin_path()
+        )
 
     @router.websocket("/ws/events")
     async def ws_events(websocket: WebSocket) -> None:
+        loop = asyncio.get_running_loop()
+        app.state.event_loop = loop
+        ev = getattr(app.state, "shutdown_event", None)
+        if ev is None:
+            ev = asyncio.Event()
+            app.state.shutdown_event = ev
+            if getattr(app.state, "shutting_down", False):
+                ev.set()
+        if getattr(app.state, "shutting_down", False):
+            await websocket.close()
+            return
         await websocket.accept()
         try:
-            while True:
+            while not getattr(app.state, "shutting_down", False):
                 await websocket.send_json({"type": "overview", "data": _overview_payload()})
-                await asyncio.sleep(3.0)
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=3.0)
+                    break
+                except (asyncio.TimeoutError, TimeoutError):
+                    continue
         except WebSocketDisconnect:
             return
+        finally:
+            with contextlib.suppress(Exception):
+                await websocket.close()
 
     app.include_router(router)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -1490,11 +1732,15 @@ def build_full_app(
     pool.running_task_provider = hub.task_store.running_tasks
 
     def _record_dispatch_tool_activity(
-        account_id: str | None, project_id: str, task_completed: bool
+        account_id: str | None,
+        project_id: str,
+        task_id: str | None = None,
+        task_completed: bool = False,
     ) -> None:
         pool.record_tab_activity(
             account_id,
             project_id,
+            task_id=task_id,
             tool_calls_delta=0 if task_completed else 1,
             task_completed=task_completed,
         )
@@ -1504,6 +1750,9 @@ def build_full_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        _app.state.event_loop = asyncio.get_running_loop()
+        if getattr(_app.state, "shutdown_event", None) is None:
+            _app.state.shutdown_event = asyncio.Event()
         if sched is not None:
             await sched.start()
         auto_tunnel_task: asyncio.Task[None] | None = None
@@ -1539,6 +1788,10 @@ def build_full_app(
         try:
             yield
         finally:
+            _app.state.shutting_down = True
+            ev = getattr(_app.state, "shutdown_event", None)
+            if ev is not None:
+                ev.set()
             if auto_tunnel_task is not None and not auto_tunnel_task.done():
                 auto_tunnel_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

@@ -6,6 +6,7 @@ const state = {
   accounts: [],
   activeTasks: [],
   updateState: "idle",
+  logCategory: "all",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -101,6 +102,18 @@ async function pollUpdate() {
   }
 }
 
+function renderSessionLimitButton(unlocked) {
+  const btn = $("btn-toggle-session-limit");
+  if (!btn) return;
+  if (unlocked) {
+    btn.textContent = "恢复单项目单会话限制";
+    btn.className = "btn ghost session-unlocked small";
+  } else {
+    btn.textContent = "解除单项目单会话限制";
+    btn.className = "btn danger-solid small";
+  }
+}
+
 function renderOverview(data) {
   state.overview = data;
   state.activeTasks = data.active_tasks || [];
@@ -117,6 +130,7 @@ function renderOverview(data) {
   $("stat-accounts").textContent = `当前可使用账号：${usable}个`;
   $("perm-select").value = data.permission_mode;
   if (document.activeElement !== $("listen-port")) $("listen-port").value = data.listen_port;
+  renderSessionLimitButton(Boolean(data.unlock_single_project_session_limit));
   if (data.update) renderUpdate(data.update);
 }
 
@@ -291,13 +305,6 @@ async function loadTunnel() {
   $("tunnel-result").textContent = st.error || "";
 }
 
-function buildTierOptions(models, selectedModelLabel, currentTier) {
-  const found = (models || []).find((m) => m.label === selectedModelLabel);
-  const tiers = found?.thinking_tiers || [];
-  if (!tiers.length) return `<option value="">默认最高档位</option>`;
-  return tiers.map((t) => `<option value="${escapeHtml(t)}" ${currentTier === t ? "selected" : ""}>${escapeHtml(t)}</option>`).join("");
-}
-
 function accountDisplayName(a) {
   const label = (a.label || "").trim();
   const generic = !label || label === a.account_id || label.startsWith("账号 ") || label === "默认 Gemini 账号" || label === "默认Gemini账号";
@@ -305,27 +312,31 @@ function accountDisplayName(a) {
   return label || a.email || a.account_id;
 }
 
-async function saveAccountModel(id, silent = false) {
-  const modeSel = document.querySelector(`[data-acct-mode="${id}"]`);
-  const modelSel = document.querySelector(`[data-acct-model="${id}"]`);
-  const tierSel = document.querySelector(`[data-acct-tier="${id}"]`);
-  if (!modeSel) return;
-  const mode = modeSel.value;
-  const model = !modelSel?.hidden ? (modelSel.value || null) : null;
-  const tier = !tierSel?.hidden ? (tierSel.value || null) : null;
-  if (mode === "custom" && !model) { toast("请先探测并选择模型"); return; }
+async function applyCustomAccountModel(id) {
+  const inp = document.querySelector(`[data-acct-custom-input="${id}"]`);
+  const btn = document.querySelector(`[data-acct-apply="${id}"]`);
+  if (!inp) return;
+  const cleaned = inp.value.replace(/[^A-Za-z0-9]/g, "");
+  inp.value = cleaned;
+  if (!/^[A-Za-z0-9]+$/.test(cleaned)) {
+    toast("请输入纯字母和数字的模型名称（如 Helium）");
+    return;
+  }
+  if (btn) btn.disabled = true;
   try {
-    await api(`/api/accounts/${encodeURIComponent(id)}/model-mode`, {
+    const res = await api(`/api/accounts/${encodeURIComponent(id)}/model-mode`, {
       method: "POST",
-      body: JSON.stringify({
-        model_mode: mode,
-        custom_model_label: mode === "custom" ? model : null,
-        custom_thinking_tier: mode === "custom" ? tier : null,
-      }),
+      body: JSON.stringify({ model_mode: "custom", custom_model_label: cleaned }),
     });
-    if (!silent) toast(`已更新 ${id}`);
-    loadAccounts();
-  } catch (err) { toast(err.message); }
+    const hit = res.matched_label || res.custom_model_label || cleaned;
+    toast(`已应用模型：${hit}`);
+    await loadAccounts();
+    loadLogs().catch(() => {});
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function loadAccounts() {
@@ -336,13 +347,9 @@ async function loadAccounts() {
     return;
   }
   $("accounts-grid").innerHTML = list.map((a) => {
-    const models = a.discovered_models || [];
-    const activeModel = a.custom_model_label || (models[0]?.label || "");
-    const modelOpts = models.length
-      ? models.map((m) => `<option value="${escapeHtml(m.label)}" ${activeModel === m.label ? "selected" : ""}>${escapeHtml(m.label)}</option>`).join("")
-      : `<option value="">点击探测模型</option>`;
-    const tierOpts = buildTierOptions(models, activeModel, a.custom_thinking_tier);
-    const customHidden = a.model_mode === "custom" ? "" : "hidden";
+    const isCustom = a.model_mode === "custom";
+    const customHidden = isCustom ? "" : "hidden";
+    const echoModel = (a.custom_model_label || "").replace(/[^A-Za-z0-9]/g, "");
     const paused = !!a.paused;
     return `
       <div class="acct-card ${paused ? "acct-paused" : ""}">
@@ -353,16 +360,23 @@ async function loadAccounts() {
         <div class="acct-projects">正在开发的项目：${Number(a.active_projects || 0)}个</div>
         <div class="form-row">
           <select data-acct-mode="${escapeHtml(a.account_id)}">
-            <option value="auto" ${a.model_mode === "auto" ? "selected" : ""}>Auto（最高推理档位）</option>
-            <option value="custom" ${a.model_mode === "custom" ? "selected" : ""}>Custom（指定模型+档位）</option>
+            <option value="auto" ${!isCustom ? "selected" : ""}>Auto</option>
+            <option value="custom" ${isCustom ? "selected" : ""}>Custom</option>
           </select>
-          <select data-acct-model="${escapeHtml(a.account_id)}" ${customHidden}>${modelOpts}</select>
-          <select data-acct-tier="${escapeHtml(a.account_id)}" ${customHidden}>${tierOpts}</select>
+          <input
+            type="text"
+            class="acct-model-input"
+            data-acct-custom-input="${escapeHtml(a.account_id)}"
+            placeholder="选择模型（如 Helium）"
+            value="${escapeHtml(echoModel)}"
+            title="${escapeHtml(a.custom_model_label || "")}"
+            ${customHidden}
+          />
+          <button type="button" class="btn primary small" data-acct-apply="${escapeHtml(a.account_id)}" ${customHidden}>应用</button>
         </div>
         <div class="form-row">
           <button class="btn secondary small" data-open="${escapeHtml(a.account_id)}">进入该gemini主页</button>
           <button class="btn secondary small" data-pause="${escapeHtml(a.account_id)}" data-paused="${paused ? "1" : "0"}">${paused ? "恢复使用" : "暂停使用"}</button>
-          <button class="btn ghost small" data-discover="${escapeHtml(a.account_id)}">探测模型</button>
         </div>
       </div>`;
   }).join("");
@@ -383,38 +397,43 @@ async function loadAccounts() {
   });
 
   document.querySelectorAll("[data-acct-mode]").forEach((sel) => {
-    sel.addEventListener("change", () => {
+    sel.addEventListener("change", async () => {
       const id = sel.dataset.acctMode;
       const isCustom = sel.value === "custom";
-      document.querySelector(`[data-acct-model="${id}"]`).hidden = !isCustom;
-      document.querySelector(`[data-acct-tier="${id}"]`).hidden = !isCustom;
-      saveAccountModel(id, true);
+      const inp = document.querySelector(`[data-acct-custom-input="${id}"]`);
+      const applyBtn = document.querySelector(`[data-acct-apply="${id}"]`);
+      if (inp) inp.hidden = !isCustom;
+      if (applyBtn) applyBtn.hidden = !isCustom;
+      if (!isCustom) {
+        try {
+          await api(`/api/accounts/${encodeURIComponent(id)}/model-mode`, {
+            method: "POST",
+            body: JSON.stringify({ model_mode: "auto", custom_model_label: null }),
+          });
+          toast("已切换为 Auto 默认模型");
+          loadAccounts();
+        } catch (err) { toast(err.message); }
+      } else if (inp) {
+        inp.focus();
+      }
     });
   });
 
-  document.querySelectorAll("[data-acct-model]").forEach((sel) => {
-    sel.addEventListener("change", () => {
-      const id = sel.dataset.acctModel;
-      const acct = state.accounts.find((x) => x.account_id === id);
-      const tierSel = document.querySelector(`[data-acct-tier="${id}"]`);
-      tierSel.innerHTML = buildTierOptions(acct?.discovered_models || [], sel.value, null);
-      saveAccountModel(id, true);
+  document.querySelectorAll("[data-acct-custom-input]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const filtered = inp.value.replace(/[^A-Za-z0-9]/g, "");
+      if (inp.value !== filtered) inp.value = filtered;
+    });
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        applyCustomAccountModel(inp.dataset.acctCustomInput);
+      }
     });
   });
 
-  document.querySelectorAll("[data-acct-tier]").forEach((sel) => {
-    sel.addEventListener("change", () => saveAccountModel(sel.dataset.acctTier, true));
-  });
-
-  document.querySelectorAll("[data-discover]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.discover;
-      try {
-        const res = await api(`/api/accounts/${encodeURIComponent(id)}/discover-models`, { method: "POST" });
-        toast(res.models?.length ? `已探测到 ${res.models.length} 个模型` : (res.note || "未检测到模型选项"));
-        loadAccounts();
-      } catch (err) { toast(err.message); }
-    });
+  document.querySelectorAll("[data-acct-apply]").forEach((btn) => {
+    btn.addEventListener("click", () => applyCustomAccountModel(btn.dataset.acctApply));
   });
 
   document.querySelectorAll("[data-open]").forEach((btn) => {
@@ -456,23 +475,38 @@ async function loadAccounts() {
   });
 }
 
-async function loadSnapshots() {
-  const data = await api("/api/snapshots");
-  const snaps = data.snapshots || [];
-  if (!snaps.length) { $("snapshots-list").innerHTML = `<p class="muted">暂无快照记录。</p>`; return; }
-  $("snapshots-list").innerHTML = snaps.map((s) => `
-    <div class="list-item">
-      <div class="item-meta">
-        <div><strong>${escapeHtml(s.snapshot_id)}</strong>
-        <small>${escapeHtml(s.note || "changeset")} · ${escapeHtml(s.file_count)} 文件 · ${escapeHtml(s.created_at)}</small></div>
+function formatLocalTime(isoTs) {
+  if (!isoTs) return "--:--:--";
+  const d = new Date(isoTs);
+  if (Number.isNaN(d.getTime())) return String(isoTs).slice(11, 19) || "--:--:--";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+async function loadLogs() {
+  const cat = state.logCategory || "all";
+  const data = await api(`/api/logs?limit=150&category=${encodeURIComponent(cat)}`);
+  const items = data.logs || [];
+  const box = $("logs-list");
+  if (!box) return;
+  if (!items.length) {
+    box.innerHTML = `<p class="muted">暂无匹配的日志记录。</p>`;
+    return;
+  }
+  box.innerHTML = items.map((item) => `
+    <div class="log-card" data-log-toggle>
+      <div class="log-line">
+        <span class="log-time">${escapeHtml(formatLocalTime(item.ts))}</span>
+        <span class="log-badge tone-${escapeHtml(item.badge_tone || "system")}">${escapeHtml(item.badge || "系统")}</span>
+        <span class="log-summary" title="${escapeHtml(item.summary || "")}">${escapeHtml(item.summary || "")}</span>
       </div>
-      <button class="btn small secondary" data-rollback="${escapeHtml(s.snapshot_id)}">回滚</button>
+      <div class="log-detail" hidden>${escapeHtml(item.detail || "")}</div>
     </div>`).join("");
-  document.querySelectorAll("[data-rollback]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.rollback;
-      await api(`/api/snapshots/${encodeURIComponent(id)}/rollback`, { method: "POST" });
-      toast(`已回滚 ${id}`);
+
+  box.querySelectorAll("[data-log-toggle]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const detail = card.querySelector(".log-detail");
+      if (detail) detail.hidden = !detail.hidden;
     });
   });
 }
@@ -520,8 +554,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function pingHealth(base) {
   try {
-    await fetch(new URL("/health", base), { mode: "no-cors", cache: "no-store" });
-    return true;
+    const resp = await fetch(new URL("/health", base), { cache: "no-store" });
+    return resp.ok;
   } catch (_) { return false; }
 }
 
@@ -533,11 +567,11 @@ async function restartAndFollow() {
   const samePort = new URL(target).port === location.port;
   const deadline = Date.now() + 45000;
   if (samePort) {
-    while (Date.now() < deadline && (await pingHealth(target))) await sleep(400);
+    while (Date.now() < deadline && (await pingHealth(target))) await sleep(300);
   }
   while (Date.now() < deadline) {
     if (await pingHealth(target)) { location.href = target; return; }
-    await sleep(600);
+    await sleep(500);
   }
   toast("重启超时，请重新打开 GemBridge.exe");
 }
@@ -622,6 +656,9 @@ function wireEvents() {
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       tab.classList.add("active");
       $(`tab-${tab.dataset.tab}`).classList.add("active");
+      if (tab.dataset.tab === "health") {
+        loadLogs().catch(() => {});
+      }
     });
   });
 
@@ -797,6 +834,7 @@ function wireEvents() {
       toast(res.running ? "隧道已启动" : (res.error || "启动失败"));
       $("tunnel-token").value = "";
       loadTunnel();
+      loadLogs().catch(() => {});
       renderOverview(await api("/api/overview"));
     } catch (err) { toast(err.message); }
   });
@@ -805,6 +843,7 @@ function wireEvents() {
     await api("/api/tunnel/stop", { method: "POST" });
     toast("已停止隧道");
     loadTunnel();
+    loadLogs().catch(() => {});
     renderOverview(await api("/api/overview"));
   });
 
@@ -835,10 +874,24 @@ function wireEvents() {
     finally { btn.disabled = false; }
   });
 
-  $("btn-rotate-key").addEventListener("click", async () => {
-    await api("/api/config/rotate-key", { method: "POST", body: JSON.stringify({}) });
-    toast("已重置 Hub 密钥");
-    renderOverview(await api("/api/overview"));
+  $("btn-toggle-session-limit").addEventListener("click", async () => {
+    const current = Boolean(state.overview?.unlock_single_project_session_limit);
+    const next = !current;
+    try {
+      const res = await api("/api/config/session-limit", {
+        method: "POST",
+        body: JSON.stringify({ unlocked: next }),
+      });
+      const unlocked = Boolean(res.unlock_single_project_session_limit);
+      renderSessionLimitButton(unlocked);
+      toast(
+        unlocked
+          ? `已解除限制（单账号最多 ${res.max_concurrent_tabs_per_account || 5} 并发会话）`
+          : "已恢复单项目单会话限制"
+      );
+      renderOverview(await api("/api/overview"));
+      loadLogs().catch(() => {});
+    } catch (err) { toast(err.message); }
   });
 
   $("btn-install-ag").addEventListener("click", async () => {
@@ -862,7 +915,19 @@ function wireEvents() {
     toast("已导出 Claude Code 配置");
   });
 
-  $("btn-refresh-snaps").addEventListener("click", loadSnapshots);
+  document.querySelectorAll("[data-log-cat]").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      state.logCategory = pill.dataset.logCat || "all";
+      document.querySelectorAll("[data-log-cat]").forEach((p) => {
+        p.classList.toggle("active", p === pill);
+      });
+      loadLogs().catch((err) => toast(err.message));
+    });
+  });
+
+  $("btn-refresh-logs").addEventListener("click", () => {
+    loadLogs().catch((err) => toast(err.message));
+  });
   $("btn-refresh-doctor").addEventListener("click", loadDoctor);
 }
 
@@ -1006,7 +1071,7 @@ async function init() {
   const overview = await api("/api/overview");
   renderOverview(overview);
   if (overview.update) renderUpdate(overview.update);
-  await Promise.all([loadEnvironments(), loadTunnel(), loadAccounts(), loadSnapshots(), loadDoctor()]);
+  await Promise.all([loadEnvironments(), loadTunnel(), loadAccounts(), loadLogs(), loadDoctor()]);
   connectWs();
   checkUpdate();
 }

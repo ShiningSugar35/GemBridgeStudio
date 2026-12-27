@@ -1,10 +1,11 @@
-"""Pure-Python websockets CDP client for dynamic model/tier control and Task Capsules."""
+"""Pure-Python websockets CDP client for Temporary Chat, silent model matching, and Task Capsules."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -15,69 +16,85 @@ import httpx
 from gembridge.browser.isolator import VISIBILITY_OVERRIDE_JS
 from gembridge.core.models import ModelSelectionMode, TaskCapsule
 
-# Dynamic reasoning/thinking intensity keywords ranked ascending (novel labels fall back to index)
-_TIER_RANK_KEYWORDS: tuple[tuple[str, int], ...] = (
-    ("none", 0),
-    ("minimal", 10),
-    ("low", 20),
-    ("低", 20),
-    ("medium", 30),
-    ("balanced", 30),
-    ("中", 30),
-    ("high", 40),
-    ("高", 40),
-    ("xhigh", 50),
-    ("extra", 50),
-    ("max", 60),
-    ("deep", 60),
-    ("最高", 60),
-)
-
 _FAST_MODEL_HINTS = ("flash", "lite", "fast", "mini", "turbo", "快速")
-_DEEP_MODEL_HINTS = ("pro", "thinking", "reason", "ultra", "carbon", "neon", "helium", "deep", "推理", "深度")
+_DEEP_MODEL_HINTS = (
+    "pro",
+    "thinking",
+    "reason",
+    "ultra",
+    "carbon",
+    "neon",
+    "helium",
+    "deep",
+    "推理",
+    "深度",
+)
+_ALNUM_CUSTOM_MODEL_RE = re.compile(r"^[A-Za-z0-9]+$")
 
 
 @dataclass(slots=True)
 class DiscoveredModel:
     label: str
-    thinking_tiers: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class AccountCapabilities:
     models: list[DiscoveredModel] = field(default_factory=list)
     active_model: str | None = None
-    active_tier: str | None = None
     account_email: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class CDPSelection:
     model_label: str
-    thinking_tier: str | None
     mode: ModelSelectionMode
     reason: str
 
 
-def _rank_tier(tier_label: str, index: int) -> tuple[int, int]:
-    lower = tier_label.strip().lower()
-    best = 0
-    for keyword, score in _TIER_RANK_KEYWORDS:
-        if keyword in lower:
-            best = max(best, score)
-    return best, index
+def is_valid_custom_model_input(query: str | None) -> bool:
+    """Return True when query is a non-empty pure ASCII alphanumeric identifier."""
+    return bool(query and _ALNUM_CUSTOM_MODEL_RE.fullmatch(query.strip()))
 
 
-def pick_highest_thinking_tier(tiers: list[str]) -> str | None:
-    """Select the highest reasoning/thinking tier exposed by the model's live DOM."""
-    if not tiers:
+def normalize_model_token(text: str | None) -> str:
+    """Strip spaces/punctuation and lowercase for resilient model name matching."""
+    return "".join(ch.lower() for ch in str(text or "") if ch.isalnum())
+
+
+def match_custom_model_label(query: str, candidates: list[str]) -> str | None:
+    """Match a user's normalized model query (e.g. 'helium', '4carbon', 'Carbon') to a live label."""
+    q_norm = normalize_model_token(query)
+    if not q_norm:
         return None
-    ranked = sorted(
-        enumerate(tiers),
-        key=lambda item: _rank_tier(item[1], item[0]),
-        reverse=True,
-    )
-    return ranked[0][1]
+    cleaned = [c.strip() for c in candidates if str(c or "").strip()]
+    if not cleaned:
+        return None
+
+    # 1. Exact normalized match (e.g. '4carbon' -> '4 Carbon', 'HELIUM' -> 'Helium')
+    for cand in cleaned:
+        if normalize_model_token(cand) == q_norm:
+            return cand
+
+    # 2. Word-token match (e.g. 'Carbon' -> '4 Carbon')
+    token_hits: list[tuple[int, int, str]] = []
+    for idx, cand in enumerate(cleaned):
+        tokens = [t.lower() for t in re.split(r"[^A-Za-z0-9\u4e00-\u9fff]+", cand) if t]
+        if q_norm in tokens:
+            token_hits.append((len(normalize_model_token(cand)), idx, cand))
+    if token_hits:
+        token_hits.sort()
+        return token_hits[0][2]
+
+    # 3. Substring normalized match (shortest normalized candidate wins)
+    sub_hits: list[tuple[int, int, str]] = []
+    for idx, cand in enumerate(cleaned):
+        c_norm = normalize_model_token(cand)
+        if q_norm in c_norm:
+            sub_hits.append((len(c_norm), idx, cand))
+    if sub_hits:
+        sub_hits.sort()
+        return sub_hits[0][2]
+    return None
 
 
 def classify_and_select_model(
@@ -86,62 +103,35 @@ def classify_and_select_model(
     mode: ModelSelectionMode = "auto",
     task_weight: str = "deep",
     custom_model_label: str | None = None,
-    custom_thinking_tier: str | None = None,
 ) -> CDPSelection:
-    """Resolve Auto (task-weighted + max reasoning tier) or Custom explicit model/tier.
-
-    Never supports 'follow current web model'.
-    """
+    """Resolve explicit Custom model match or weighted Auto fallback from capabilities."""
     if not capabilities.models:
         raise ValueError("No live Gemini Web models discovered for this account.")
 
+    labels = [m.label for m in capabilities.models]
     if mode == "custom":
         if not custom_model_label:
             raise ValueError("Custom mode requires an explicit custom_model_label.")
-        target = next(
-            (m for m in capabilities.models if m.label.lower() == custom_model_label.lower()),
-            None,
-        )
-        if target is None:
+        matched = match_custom_model_label(custom_model_label, labels)
+        if matched is None:
             raise ValueError(
                 f"Requested custom model {custom_model_label!r} not exposed by account DOM."
             )
-        chosen_tier: str | None = None
-        if target.thinking_tiers:
-            if custom_thinking_tier:
-                matched_tier = next(
-                    (t for t in target.thinking_tiers if t.lower() == custom_thinking_tier.lower()),
-                    None,
-                )
-                if matched_tier is None:
-                    raise ValueError(
-                        f"Requested tier {custom_thinking_tier!r} not available on {target.label!r}."
-                    )
-                chosen_tier = matched_tier
-            else:
-                chosen_tier = pick_highest_thinking_tier(target.thinking_tiers)
         return CDPSelection(
-            model_label=target.label,
-            thinking_tier=chosen_tier,
+            model_label=matched,
             mode="custom",
             reason="Explicit user Custom selection.",
         )
 
-    # Auto mode: classify fast vs deep and ALWAYS choose highest available reasoning tier
     hints = _FAST_MODEL_HINTS if task_weight == "fast" else _DEEP_MODEL_HINTS
     best_model = max(
         capabilities.models,
-        key=lambda m: (
-            sum(1 for h in hints if h in m.label.lower()),
-            len(m.thinking_tiers),
-        ),
+        key=lambda m: sum(1 for h in hints if h in m.label.lower()),
     )
-    highest_tier = pick_highest_thinking_tier(best_model.thinking_tiers)
     return CDPSelection(
         model_label=best_model.label,
-        thinking_tier=highest_tier,
         mode="auto",
-        reason=f"Auto ({task_weight}) selected highest supported reasoning tier.",
+        reason=f"Auto ({task_weight}) model classification.",
     )
 
 
@@ -268,8 +258,15 @@ class CDPClient:
             return sid
         return None
 
+    async def activate_target(self, target_id: str) -> None:
+        """Bring target tab to active focus inside its isolated browser window."""
+        if not target_id:
+            return
+        with contextlib.suppress(Exception):
+            await self.send("Target.activateTarget", {"targetId": target_id})
+
     async def ensure_page_session(self, target_id: str | None = None) -> str | None:
-        """Ensure an active flattened Page session exists, preferring Gemini Web tabs."""
+        """Ensure an active flattened Page session exists, never attaching dirty /app/<id> tabs."""
         if target_id:
             return await self.attach_to_target(target_id)
         if self._default_session_id is not None:
@@ -278,11 +275,26 @@ class CDPClient:
         pages = [t for t in targets if t.get("type") == "page" and t.get("targetId")]
         if not pages:
             return None
-        preferred = next(
-            (t for t in pages if "gemini.google.com" in str(t.get("url") or "").lower()),
-            pages[0],
-        )
-        return await self.attach_to_target(str(preferred["targetId"]))
+
+        def _is_dirty_history(u: str) -> bool:
+            low = u.lower().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+            return "gemini.google.com/app/" in low
+
+        clean_gemini = [
+            t
+            for t in pages
+            if "gemini.google.com" in str(t.get("url") or "").lower()
+            and not _is_dirty_history(str(t.get("url") or ""))
+        ]
+        if clean_gemini:
+            return await self.attach_to_target(str(clean_gemini[0]["targetId"]))
+        non_dirty = [t for t in pages if not _is_dirty_history(str(t.get("url") or ""))]
+        if non_dirty:
+            return await self.attach_to_target(str(non_dirty[0]["targetId"]))
+        new_tid = await self.create_tab("https://gemini.google.com/app")
+        if new_tid:
+            return await self.attach_to_target(new_tid)
+        return None
 
     async def evaluate_js(self, expression: str, *, session_id: str | None = None) -> Any:
         sid = self._effective_session(session_id)
@@ -303,6 +315,99 @@ class CDPClient:
         )
         await self.evaluate_js(VISIBILITY_OVERRIDE_JS, session_id=sid)
 
+    async def prepare_session_mode(
+        self,
+        *,
+        execution_mode: str = "chat",
+        temporary_chat: bool = True,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Silently activate Temporary Chat (for chat mode) and align Chat/Task mode switch."""
+        sid = self._effective_session(session_id)
+        mode = "task" if str(execution_mode or "chat").strip().lower() == "task" else "chat"
+        want_temp = bool(temporary_chat and mode == "chat")
+        mode_json = json.dumps(mode, ensure_ascii=True)
+        temp_json = json.dumps(want_temp, ensure_ascii=True)
+        js = (
+            "(async () => {"
+            "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+            f"  const wantMode = {mode_json};"
+            f"  const wantTemp = {temp_json};"
+            "  const attrBlob = (el) => ["
+            "    el.getAttribute?.('aria-label') || '',"
+            "    el.getAttribute?.('data-test-id') || '',"
+            "    el.getAttribute?.('mattooltip') || '',"
+            "    el.getAttribute?.('data-mat-tooltip') || '',"
+            "    el.getAttribute?.('title') || '',"
+            "    (el.innerText || '').trim().split('\\n')[0] || ''"
+            "  ].join(' ').trim();"
+            "  const isActive = (el) => Boolean("
+            "    el.getAttribute?.('aria-pressed') === 'true' ||"
+            "    el.getAttribute?.('aria-selected') === 'true' ||"
+            "    el.getAttribute?.('aria-checked') === 'true' ||"
+            "    el.classList?.contains('active') ||"
+            "    el.classList?.contains('selected')"
+            "  );"
+            "  let tempState = 'skipped';"
+            "  if (wantTemp) {"
+            "    const TEMP_RE = /temporary\\s*chat|temp[-_]?chat|临时对话|临时聊天/i;"
+            "    const alreadyBanner = Boolean(document.querySelector("
+            "      '[data-test-id*=\"temp-chat-banner\"], [data-test-id*=\"temporary-chat-active\"]'"
+            "    ));"
+            "    const candidates = Array.from(document.querySelectorAll("
+            "      'button, [role=\"button\"], [role=\"menuitem\"], [data-test-id*=\"temp\"], [mattooltip]'"
+            "    ));"
+            "    const btn = candidates.find((el) => {"
+            "      if (el.tagName === 'A' && /^https?:/i.test(el.getAttribute('href') || '')) return false;"
+            "      return TEMP_RE.test(attrBlob(el));"
+            "    });"
+            "    if (alreadyBanner || (btn && isActive(btn))) {"
+            "      tempState = 'already_active';"
+            "    } else if (btn && typeof btn.click === 'function') {"
+            "      btn.click();"
+            "      tempState = 'activated';"
+            "      await sleep(200);"
+            "    } else {"
+            "      tempState = 'unavailable';"
+            "    }"
+            "  }"
+            "  let modeSwitched = false;"
+            "  const CHAT_RE = /^(chat|对话|聊天|对话模式)$/i;"
+            "  const TASK_RE = /^(task|tasks|任务|任务模式)$/i;"
+            "  const switches = Array.from(document.querySelectorAll("
+            "    'button, [role=\"tab\"], [role=\"radio\"], [data-test-id*=\"mode\"]'"
+            "  )).filter((el) => !el.closest('nav, [role=\"navigation\"]'));"
+            "  const chatEl = switches.find((el) => {"
+            "    const t = (el.innerText || el.getAttribute?.('aria-label') || '').trim();"
+            "    const tid = (el.getAttribute?.('data-test-id') || '').toLowerCase();"
+            "    return CHAT_RE.test(t) || /\\bchat[-_\\s]?mode\\b/.test(tid + ' ' + t.toLowerCase());"
+            "  });"
+            "  const taskEl = switches.find((el) => {"
+            "    const t = (el.innerText || el.getAttribute?.('aria-label') || '').trim();"
+            "    const tid = (el.getAttribute?.('data-test-id') || '').toLowerCase();"
+            "    return TASK_RE.test(t) || /\\btask[-_\\s]?mode\\b/.test(tid + ' ' + t.toLowerCase());"
+            "  });"
+            "  if (chatEl || taskEl) {"
+            "    const targetEl = wantMode === 'task' ? taskEl : chatEl;"
+            "    if (targetEl && !isActive(targetEl) && typeof targetEl.click === 'function') {"
+            "      targetEl.click();"
+            "      modeSwitched = true;"
+            "      await sleep(180);"
+            "    }"
+            "  }"
+            "  return { ok: true, execution_mode: wantMode, temporary_chat: tempState, mode_switched: modeSwitched };"
+            "})()"
+        )
+        raw = await self.evaluate_js(js, session_id=sid)
+        if isinstance(raw, dict):
+            return raw
+        return {
+            "ok": bool(raw),
+            "execution_mode": mode,
+            "temporary_chat": "activated" if want_temp else "skipped",
+            "mode_switched": False,
+        }
+
     async def discover_account_models(self, *, session_id: str | None = None) -> AccountCapabilities:
         """Query the live Gemini Web DOM model picker (opening menu briefly if closed)."""
         sid = self._effective_session(session_id)
@@ -311,13 +416,12 @@ class CDPClient:
             "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
             "  const menuSel = '[role=\"menuitem\"], [role=\"menuitemradio\"], [role=\"option\"], "
             "    [data-test-id*=\"model\"], [data-model-option], .mat-mdc-menu-item';"
-            "  const tierSel = '[data-thinking-tier], [data-test-id*=\"thinking\"], [role=\"option\"]';"
             "  const triggerSel = 'bard-mode-switcher button, [data-test-id*=\"bard-mode-menu\"], "
             "button[aria-label*=\"model\" i], button[aria-label*=\"模型\"]';"
-            "  const TRIGGER_HINT_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|fast|deep|2\\.|3\\.|模型|模式|推理|思考/i;"
+            "  const TRIGGER_HINT_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|fast|deep|2\\.|3\\.|4\\.|模型|模式|推理|思考/i;"
             "  const BAD_LABELS = new Set(['upload', 'push_pin', 'edit', 'delete', 'share', 'more_vert', "
             "'mark_chat_unread', 'report', 'flag', 'content_copy', 'thumb_up', 'thumb_down', 'close', 'settings']);"
-            "  const LABEL_HINT_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|fast|deep|2\\.|3\\.|推理|快速|思考|高级|模型/i;"
+            "  const LABEL_HINT_RE = /gemini|flash|pro|ultra|thinking|helium|carbon|neon|fast|deep|2\\.|3\\.|4\\.|推理|快速|思考|高级|模型/i;"
             "  let openedTrigger = null;"
             "  let items = Array.from(document.querySelectorAll(menuSel));"
             "  if (!items.length) {"
@@ -345,74 +449,108 @@ class CDPClient:
             "    if (!/[a-z\\u4e00-\\u9fff]/.test(low) && !/[\\u4e00-\\u9fff]/.test(rawLabel)) continue;"
             "    if (!LABEL_HINT_RE.test(rawLabel)) continue;"
             "    seen.add(low);"
-            "    const tiers = Array.from(el.querySelectorAll(tierSel))"
-            "      .map((t) => (t.innerText || t.getAttribute('aria-label') || '').trim())"
-            "      .filter((s) => s && s.toLowerCase() !== low && !BAD_LABELS.has(s.toLowerCase()));"
-            "    models.push({ label: rawLabel, thinking_tiers: Array.from(new Set(tiers)) });"
+            "    models.push({ label: rawLabel });"
             "  }"
             "  const activeModel = document.querySelector('[data-active-model], bard-mode-switcher button')?.textContent?.trim() || null;"
-            "  const activeTier = document.querySelector('[data-active-tier]')?.textContent?.trim() || null;"
             "  const acctEl = document.querySelector('a[aria-label*=\"@\"], button[aria-label*=\"@\"]');"
             "  const acctLabel = acctEl ? (acctEl.getAttribute('aria-label') || '') : '';"
             "  const em = acctLabel.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/);"
             "  if (openedTrigger) {"
             "    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));"
             "  }"
-            "  return { models, active_model: activeModel, active_tier: activeTier, account_email: em ? em[0] : null };"
+            "  return { models, active_model: activeModel, account_email: em ? em[0] : null };"
             "})()"
         )
         raw = await self.evaluate_js(js, session_id=sid) or {}
+        if not isinstance(raw, dict):
+            raw = {}
         models = [
-            DiscoveredModel(
-                label=str(m.get("label", "")).strip(),
-                thinking_tiers=[str(t).strip() for t in (m.get("thinking_tiers") or []) if str(t).strip()],
-            )
+            DiscoveredModel(label=str(m.get("label", "")).strip())
             for m in (raw.get("models") or [])
-            if str(m.get("label", "")).strip()
+            if isinstance(m, dict) and str(m.get("label", "")).strip()
         ]
         return AccountCapabilities(
             models=models,
             active_model=raw.get("active_model"),
-            active_tier=raw.get("active_tier"),
             account_email=raw.get("account_email"),
         )
 
-    async def select_model_and_tier(
+    async def select_model(
         self,
-        selection: CDPSelection,
+        model_label: str,
         *,
         session_id: str | None = None,
     ) -> bool:
-        """Click the selected model and thinking tier in the live Gemini Web DOM."""
+        """Click the matched model option in the live Gemini Web DOM and close the menu."""
         sid = self._effective_session(session_id)
-        m_json = json.dumps(selection.model_label, ensure_ascii=True)
-        t_json = json.dumps(selection.thinking_tier or "", ensure_ascii=True)
+        norm_target = normalize_model_token(model_label)
+        m_json = json.dumps(norm_target, ensure_ascii=True)
         js = (
-            f"(async () => {{"
-            f"  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
-            f"  const targetModel = {m_json}.toLowerCase();"
-            f"  const targetTier = {t_json}.toLowerCase();"
-            f"  const menuSel = '[role=\"menuitem\"], [role=\"menuitemradio\"], [role=\"option\"], "
-            f"    [data-test-id*=\"model\"], [data-model-option], .mat-mdc-menu-item';"
-            f"  const tierSel = '[data-thinking-tier], [data-test-id*=\"thinking\"], [role=\"option\"], [role=\"menuitemradio\"]';"
-            f"  let opts = Array.from(document.querySelectorAll(menuSel));"
-            f"  if (!opts.length) {{"
-            f"    const trigger = document.querySelector('bard-mode-switcher button, button[data-test-id*=\"bard-mode-menu\"], button[aria-label*=\"model\" i], button[aria-label*=\"模型\"], button[aria-haspopup=\"menu\"]');"
-            f"    if (trigger) {{ trigger.click(); await sleep(250); opts = Array.from(document.querySelectorAll(menuSel)); }}"
-            f"  }}"
-            f"  const m = opts.find((el) => (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase().includes(targetModel));"
-            f"  if (!m) return false;"
-            f"  m.click();"
-            f"  if (targetTier) {{"
-            f"    await sleep(180);"
-            f"    const tiers = Array.from(document.querySelectorAll(tierSel));"
-            f"    const t = tiers.find((el) => (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase().includes(targetTier));"
-            f"    if (t) t.click();"
-            f"  }}"
-            f"  return true;"
-            f"}})()"
+            "(async () => {"
+            "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+            f"  const targetNorm = {m_json};"
+            "  if (!targetNorm) return false;"
+            "  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\\u4e00-\\u9fff]/g, '');"
+            "  const menuSel = '[role=\"menuitem\"], [role=\"menuitemradio\"], [role=\"option\"], "
+            "    [data-test-id*=\"model\"], [data-model-option], .mat-mdc-menu-item';"
+            "  const triggerSel = 'bard-mode-switcher button, [data-test-id*=\"bard-mode-menu\"], "
+            "button[aria-label*=\"model\" i], button[aria-label*=\"模型\"]';"
+            "  let opened = false;"
+            "  let opts = Array.from(document.querySelectorAll(menuSel));"
+            "  if (!opts.length) {"
+            "    const trigger = Array.from(document.querySelectorAll(triggerSel)).find("
+            "      (b) => !b.closest('[role=\"menu\"], nav, [role=\"navigation\"]')"
+            "    );"
+            "    if (trigger && typeof trigger.click === 'function') {"
+            "      trigger.click(); opened = true; await sleep(250);"
+            "      opts = Array.from(document.querySelectorAll(menuSel));"
+            "    }"
+            "  }"
+            "  const hit = opts.find((el) => {"
+            "    const first = (el.innerText || el.getAttribute('aria-label') || '').trim().split('\\n')[0];"
+            "    const n = norm(first);"
+            "    return n === targetNorm || (n && n.includes(targetNorm));"
+            "  });"
+            "  if (!hit) {"
+            "    if (opened) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));"
+            "    return false;"
+            "  }"
+            "  hit.click();"
+            "  await sleep(120);"
+            "  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));"
+            "  return true;"
+            "})()"
         )
         return bool(await self.evaluate_js(js, session_id=sid))
+
+    async def apply_custom_model(
+        self,
+        query: str,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Silently discover candidates, normalize-match query, and click if matched."""
+        cleaned = (query or "").strip()
+        if not is_valid_custom_model_input(cleaned):
+            raise ValueError("Custom 模型名称仅允许包含英文字母与数字（如 Helium、4Carbon）。")
+        sid = self._effective_session(session_id)
+        caps = await self.discover_account_models(session_id=sid)
+        candidates = [m.label for m in caps.models]
+        matched = match_custom_model_label(cleaned, candidates)
+        if matched is None:
+            return {
+                "ok": False,
+                "matched_label": None,
+                "candidates": candidates,
+                "account_email": caps.account_email,
+            }
+        clicked = await self.select_model(matched, session_id=sid)
+        return {
+            "ok": clicked,
+            "matched_label": matched if clicked else None,
+            "candidates": candidates,
+            "account_email": caps.account_email,
+        }
 
     @staticmethod
     def _composer_insert_and_send_js(text: str) -> str:
@@ -448,6 +586,108 @@ class CDPClient:
             "})()"
         )
 
+    @staticmethod
+    def _composer_mention_and_send_js(
+        app_name: str,
+        suffix_text: str,
+        fallback_full_text: str,
+    ) -> str:
+        """Instantiate Connected App @Mention Chip via autocomplete popup, then append task trigger."""
+        app_json = json.dumps(app_name, ensure_ascii=True)
+        suffix_json = json.dumps(suffix_text, ensure_ascii=True)
+        full_json = json.dumps(fallback_full_text, ensure_ascii=True)
+        return (
+            "(async () => {"
+            "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+            "  const box = document.querySelector("
+            "    'rich-textarea [contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], .ql-editor[contenteditable=\"true\"], textarea'"
+            "  );"
+            "  if (!box) return false;"
+            f"  const appName = {app_json};"
+            f"  const suffix = {suffix_json};"
+            f"  const text = {full_json};"
+            "  const prefix = '@' + appName;"
+            "  box.focus();"
+            "  try { document.execCommand('selectAll'); document.execCommand('delete'); } catch (_) {}"
+            "  if ('value' in box) { box.value = ''; } else if ((box.innerText || '').trim()) { box.innerText = ''; }"
+            "  let prefixOk = false;"
+            "  try { prefixOk = Boolean(document.execCommand('insertText', false, prefix)); } catch (_) { prefixOk = false; }"
+            "  if (!prefixOk || (('value' in box) && box.value !== prefix)) {"
+            "    if ('value' in box) { box.value = prefix; } else { box.innerText = prefix; }"
+            "  }"
+            "  try {"
+            "    box.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: prefix}));"
+            "  } catch (_) {}"
+            "  const popupSel = '[role=\"listbox\"] [role=\"option\"], .mat-mdc-option, "
+            ".cdk-overlay-pane [role=\"option\"], .cdk-overlay-pane [role=\"menuitem\"], "
+            "[data-test-id*=\"mention\"] [role=\"option\"]';"
+            "  const lowApp = appName.toLowerCase();"
+            "  let candidate = null;"
+            "  const deadline = Date.now() + 1200;"
+            "  while (Date.now() < deadline) {"
+            "    const opts = Array.from(document.querySelectorAll(popupSel));"
+            "    candidate = opts.find((el) => {"
+            "      if (el === box || (typeof box.contains === 'function' && box.contains(el))) return false;"
+            "      const label = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '')).toLowerCase();"
+            "      return label.includes(lowApp);"
+            "    }) || null;"
+            "    if (candidate) break;"
+            "    await sleep(100);"
+            "  }"
+            "  if (candidate && typeof candidate.click === 'function') {"
+            "    candidate.click();"
+            "    await sleep(100);"
+            "    box.focus();"
+            "    try {"
+            "      const sel = window.getSelection?.();"
+            "      if (sel && typeof sel.selectAllChildren === 'function' && !('value' in box)) {"
+            "        sel.selectAllChildren(box);"
+            "        sel.collapseToEnd();"
+            "      }"
+            "    } catch (_) {}"
+            "    let appended = false;"
+            "    try { appended = Boolean(document.execCommand('insertText', false, suffix)); } catch (_) { appended = false; }"
+            "    if (!appended) {"
+            "      if ('value' in box) {"
+            "        box.value = (box.value || prefix) + suffix;"
+            "      } else if (typeof box.appendChild === 'function' && typeof document.createTextNode === 'function') {"
+            "        box.appendChild(document.createTextNode(suffix));"
+            "      }"
+            "      try { box.dispatchEvent(new InputEvent('input', {bubbles: true, data: suffix})); } catch (_) {}"
+            "    }"
+            "  } else {"
+            "    box.focus();"
+            "    let inserted = false;"
+            "    try {"
+            "      document.execCommand('selectAll');"
+            "      inserted = Boolean(document.execCommand('insertText', false, text));"
+            "    } catch (_) { inserted = false; }"
+            "    if (!inserted || (('value' in box) && box.value !== text)) {"
+            "      if ('value' in box) { box.value = text; } else { box.innerText = text; }"
+            "      try { box.dispatchEvent(new InputEvent('input', {bubbles: true, data: text})); } catch (_) {}"
+            "    }"
+            "  }"
+            "  await sleep(120);"
+            "  const sendBtn = document.querySelector("
+            "    'button[aria-label*=\"Send\" i], button[aria-label*=\"发送\"], button.send-button, button[data-test-id*=\"send\"]'"
+            "  );"
+            "  if (sendBtn && !sendBtn.disabled) {"
+            "    sendBtn.click();"
+            "  } else {"
+            "    box.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', bubbles: true}));"
+            "  }"
+            "  const genSel = 'button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], "
+            "[data-generating=\"true\"], [aria-busy=\"true\"], mat-progress-spinner, .stop-icon, [data-test-id*=\"stop\"]';"
+            "  for (let i = 0; i < 4; i++) {"
+            "    if (document.querySelector(genSel)) break;"
+            "    const rem = ('value' in box) ? (box.value || '') : (box.innerText || '');"
+            "    if (!rem.trim()) break;"
+            "    await sleep(80);"
+            "  }"
+            "  return true;"
+            "})()"
+        )
+
     async def inject_task_trigger(
         self,
         capsule: TaskCapsule,
@@ -455,12 +695,50 @@ class CDPClient:
         app_name: str = "GemBridge",
         session_id: str | None = None,
     ) -> str:
-        """Type ONLY the short Task Capsule trigger string into Gemini's composer."""
+        """Instantiate @GemBridge Mention Chip and submit the short Task Capsule trigger."""
         sid = self._effective_session(session_id)
         trigger = capsule.short_trigger(app_name)
-        js = self._composer_insert_and_send_js(trigger)
+        js = self._composer_mention_and_send_js(
+            app_name,
+            capsule.short_trigger_suffix(),
+            trigger,
+        )
         await self.evaluate_js(js, session_id=sid)
         return trigger
+
+    async def inject_handoff_trigger(
+        self,
+        capsule: TaskCapsule,
+        *,
+        app_name: str = "GemBridge",
+        session_id: str | None = None,
+    ) -> str:
+        """Instantiate @GemBridge Mention Chip and submit the Fresh-Tab Baton Handoff trigger."""
+        sid = self._effective_session(session_id)
+        trigger = capsule.handoff_trigger(app_name)
+        js = self._composer_mention_and_send_js(
+            app_name,
+            capsule.handoff_trigger_suffix(),
+            trigger,
+        )
+        await self.evaluate_js(js, session_id=sid)
+        return trigger
+
+    async def is_blank_conversation_page(self, *, session_id: str | None = None) -> bool:
+        """Return False only if DOM clearly contains existing chat turns or non-blank history URL."""
+        sid = self._effective_session(session_id)
+        js = (
+            "(() => {"
+            "  const p = (location.pathname || '').replace(/\\/+$/, '');"
+            "  if (p && p !== '/app' && !/^\\/u\\/\\d+\\/app$/.test(p)) return 'dirty';"
+            "  const hasTurns = Boolean(document.querySelector("
+            "    'user-query, model-response, [data-message-id], message-content, .conversation-turn'"
+            "  ));"
+            "  return hasTurns ? 'dirty' : 'clean';"
+            "})()"
+        )
+        res = await self.evaluate_js(js, session_id=sid)
+        return res != "dirty"
 
     async def is_generating(self, *, session_id: str | None = None) -> bool:
         sid = self._effective_session(session_id)
@@ -617,7 +895,9 @@ class CDPClient:
         return str(res.get("targetId") or "")
 
     async def close_tab(self, target_id: str) -> None:
-        self._target_sessions.pop(target_id, None)
+        sid = self._target_sessions.pop(target_id, None)
+        if sid is not None and self._default_session_id == sid:
+            self._default_session_id = None
         await self.send("Target.closeTarget", {"targetId": target_id})
 
     async def list_targets(self) -> list[dict[str, Any]]:

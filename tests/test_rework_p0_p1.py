@@ -135,12 +135,12 @@ async def test_p0_1_lifespan_scheduler_dispatches_and_supervises(tmp_path: Path)
         # Wait briefly for enqueue wakeup -> automatic dispatch_task -> Ralph-Loop running
         for _ in range(40):
             m = hub.task_store.get_mission(mission.mission_id)
-            if m is not None and m.status == "running":
+            if m is not None and m.status in ("dispatched", "running"):
                 break
             await asyncio.sleep(0.05)
 
         updated = hub.task_store.get_mission(mission.mission_id)
-        assert updated is not None and updated.status == "running"
+        assert updated is not None and updated.status in ("dispatched", "running")
         assert any(cp["action"] == "dispatched" for cp in updated.checkpoints)
         # Confirm CDP Page sessionId was attached to Runtime.evaluate calls (P0-2)
         sent = ws_mocks["acct1"].sent
@@ -278,9 +278,12 @@ async def test_p1_1_and_p1_2_visibility_backends_tcp_probe_and_tokens(tmp_path: 
             assert vis_off.json()["email"] == "dev@example.com"
 
             # Model discovery persists live model + tiers
-            disc = await client.post("/api/accounts/work/discover-models")
-            assert disc.status_code == 200
-            assert disc.json()["models"][0]["thinking_tiers"] == ["Low", "High", "XHigh"]
+            mm = await client.post(
+                "/api/accounts/work/model-mode",
+                json={"model_mode": "custom", "custom_model_label": "geminipro"},
+            )
+            assert mm.status_code == 200
+            assert mm.json()["matched_model"] == "Gemini Pro"
 
             # P1-2: Real SSH TCP banner check
             probe = await client.post(
@@ -418,8 +421,10 @@ async def test_p1_1_and_p1_2_visibility_backends_tcp_probe_and_tokens(tmp_path: 
     total_bytes = sum(f.stat().st_size for f in STATIC_DIR.iterdir() if f.is_file())
     assert total_bytes < 150 * 1024
     js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
-    assert "data-acct-tier" in js
-    assert "data-discover" in js
+    assert "data-acct-custom-input" in js
+    assert "data-acct-apply" in js
+    assert "data-acct-tier" not in js
+    assert "data-discover" not in js
     assert "data-enable-env" in js
     assert "follow_current" not in js
 

@@ -229,7 +229,7 @@ async def test_gateway_serialization_profile_protocol_outline_and_image(tmp_path
 
         dev = await c.post(url + "?profile=dev", json=_rpc("tools/list"))
         dev_names = {t["name"] for t in dev.json()["result"]["tools"]}
-        assert len(dev_names) == 16
+        assert len(dev_names) == 17
         assert "get_pending_task" not in dev_names and "report_task_done" not in dev_names
         denied = await c.post(
             url + "?profile=dev",
@@ -256,7 +256,7 @@ async def test_gateway_serialization_profile_protocol_outline_and_image(tmp_path
         modern = await c.post(
             url, json=modern_payload, headers={"MCP-Protocol-Version": "2026-07-28"}
         )
-        assert modern.status_code == 200 and len(modern.json()["result"]["tools"]) == 18
+        assert modern.status_code == 200 and len(modern.json()["result"]["tools"]) == 20
         assert "mcp-session-id" not in modern.headers
 
         badver = await c.post(

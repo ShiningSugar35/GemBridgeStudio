@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from gembridge.backends import LocalBackend
-from gembridge.browser import MultiAccountWorkerPool
+from gembridge.browser import CDPClient, MultiAccountWorkerPool
 from gembridge.core import AppConfig, WorkspaceRoot
 from gembridge.gateway import CapabilityAuth, GemBridgeHub
 from gembridge.tunnels import TunnelManager
@@ -60,7 +60,34 @@ async def test_console_api_doctor_snapshots_and_tunnel_switch(tmp_path: Path) ->
     hub = GemBridgeHub({"local": be}, auth=auth, state_dir=tmp_path / "state")
     cfg_store = ConfigStore(tmp_path / "state")
     cfg_store.save(AppConfig(app_name="GemBridge"))
-    pool = MultiAccountWorkerPool(storage_root=tmp_path / "browser_storage")
+
+    async def _fake_cdp_handler(method: str, params: dict | None) -> dict:
+        if method == "Target.getTargets":
+            return {
+                "targetInfos": [
+                    {"targetId": "t1", "type": "page", "url": "https://gemini.google.com/app"}
+                ]
+            }
+        if method == "Target.attachToTarget":
+            return {"sessionId": "sid-t1"}
+        if method == "Runtime.evaluate":
+            expr = str((params or {}).get("expression") or "")
+            if "data-model-option" in expr and "models" in expr:
+                return {
+                    "result": {
+                        "value": {
+                            "models": [{"label": "Gemini Pro"}, {"label": "Helium"}],
+                            "account_email": "work@example.com",
+                        }
+                    }
+                }
+            return {"result": {"value": True}}
+        return {}
+
+    async def _cdp_factory(_slot) -> CDPClient:
+        return CDPClient("ws://127.0.0.1:9320/devtools/browser", command_handler=_fake_cdp_handler)
+
+    pool = MultiAccountWorkerPool(cdp_factory=_cdp_factory, storage_root=tmp_path / "browser_storage")
     t_mgr = TunnelManager("http://127.0.0.1:18765")
     fake_home = tmp_path / "ag_home"
 
@@ -111,9 +138,10 @@ async def test_console_api_doctor_snapshots_and_tunnel_switch(tmp_path: Path) ->
         assert bad_mm.status_code == 422
         good_mm = await client.post(
             "/api/accounts/work/model-mode",
-            json={"model_mode": "custom", "custom_model_label": "Gemini Pro", "custom_thinking_tier": "High"},
+            json={"model_mode": "custom", "custom_model_label": "GeminiPro"},
         )
         assert good_mm.status_code == 200
+        assert good_mm.json()["matched_model"] == "Gemini Pro"
 
         # Apply changeset via hub tool, list snapshots via UI API, then rollback via UI API
         cs_out = await hub.dispatcher.call_tool(

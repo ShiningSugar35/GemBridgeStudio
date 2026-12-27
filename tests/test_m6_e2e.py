@@ -182,8 +182,8 @@ async def test_pipeline1_end_to_end_stdio_to_cdp_to_receipt_and_rollback(tmp_pat
     assert capsule is not None
     dispatch = await pool.dispatch_task("acct1", capsule)
     assert dispatch["status"] == "dispatched"
-    assert dispatch["model"] == "Gemini Pro"
-    assert dispatch["thinking_tier"] == "XHigh"
+    assert dispatch["model"] is None
+    assert dispatch["execution_mode"] == "chat"
     assert len(dispatch["trigger"]) <= 80
     assert triggers
 

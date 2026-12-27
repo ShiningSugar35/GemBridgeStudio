@@ -10,10 +10,21 @@ from pydantic import BaseModel, ConfigDict, Field
 BackendKind = Literal["local", "ssh", "wsl", "docker", "peer"]
 PermissionMode = Literal["full_auto", "workspace_only", "read_only"]
 ModelSelectionMode = Literal["auto", "custom"]
+ExecutionMode = Literal["chat", "task"]
 TunnelMode = Literal["cloudflare_quick", "cloudflare_named", "ngrok"]
 TaskStatus = Literal[
-    "pending", "running", "paused", "completed", "failed", "cancelled", "needs_human"
+    "pending",
+    "dispatched",
+    "handoff_pending",
+    "running",
+    "paused",
+    "completed",
+    "failed",
+    "cancelled",
+    "needs_human",
 ]
+
+IN_FLIGHT_TASK_STATUSES: tuple[str, ...] = ("dispatched", "handoff_pending", "running")
 
 
 def utc_now_iso() -> str:
@@ -177,17 +188,34 @@ class TaskCapsule(BaseModel):
     scope_paths: list[str] = Field(default_factory=list)
     model_mode: ModelSelectionMode = "auto"
     selected_model: str | None = None
-    selected_thinking_tier: str | None = None
     task_weight: Literal["fast", "deep"] = "deep"
+    execution_mode: ExecutionMode = "chat"
+    expected_duration_s: float | None = Field(default=None, ge=60.0, le=1800.0)
     status: TaskStatus = "pending"
     snapshot_id: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
     metadata: dict[str, str] = Field(default_factory=dict)
 
+    def short_trigger_suffix(self) -> str:
+        """Return the text appended after @{app_name} for initial task claim."""
+        return f" 领取任务 #{self.task_id} 并调用 get_pending_task(task_id='{self.task_id}')"
+
     def short_trigger(self, app_name: str = "GemBridge") -> str:
         """Return a compact trigger string for CDP injection."""
-        return f"@{app_name} 领取任务 #{self.task_id} 并调用 get_pending_task"
+        return f"@{app_name}{self.short_trigger_suffix()}"
+
+    def handoff_trigger_suffix(self) -> str:
+        """Return the text appended after @{app_name} for Fresh-Tab Baton Handoff."""
+        return (
+            f" 接力继续任务 #{self.task_id}，请先调用 "
+            f"get_pending_task(task_id='{self.task_id}') 获取已完成变更账本与剩余目标，"
+            "切勿重复已完成工作，完成后调用 report_task_done"
+        )
+
+    def handoff_trigger(self, app_name: str = "GemBridge") -> str:
+        """Return the compact Fresh-Tab Baton Handoff trigger string."""
+        return f"@{app_name}{self.handoff_trigger_suffix()}"
 
 
 class GroundTruthReceipt(BaseModel):
@@ -234,7 +262,6 @@ class AccountSlotConfig(BaseModel):
     cdp_port: int | None = Field(default=None, ge=1024, le=65535)
     model_mode: ModelSelectionMode = "auto"
     custom_model_label: str | None = None
-    custom_thinking_tier: str | None = None
     enabled: bool = True
     needs_human: bool = False
     usage: dict[str, Any] | None = None
@@ -263,4 +290,5 @@ class AppConfig(BaseModel):
     worker_keys: dict[str, str] = Field(default_factory=dict)
     model_mode: ModelSelectionMode = "auto"
     custom_model_label: str | None = None
-    custom_thinking_tier: str | None = None
+    unlock_single_project_session_limit: bool = False
+    max_concurrent_tabs_per_account: int = Field(default=5, ge=1, le=10)

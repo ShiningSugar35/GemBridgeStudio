@@ -79,7 +79,7 @@ class _FakeProc:
 
 def test_tool_annotations_completeness() -> None:
     assert validate_read_only_annotations() is True
-    assert len(READ_ONLY_TOOL_NAMES) == 10
+    assert len(READ_ONLY_TOOL_NAMES) == 11
 
 
 async def test_multiplexed_hub_worker_and_auth(tmp_path: Path) -> None:

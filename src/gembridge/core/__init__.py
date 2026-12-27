@@ -10,6 +10,7 @@ from gembridge.core.ledger import (
     OutputCompactor,
 )
 from gembridge.core.models import (
+    IN_FLIGHT_TASK_STATUSES,
     AccountSlotConfig,
     AppConfig,
     BackendConfig,
@@ -17,6 +18,7 @@ from gembridge.core.models import (
     ChangesetOperation,
     CommandRecord,
     DockerOptions,
+    ExecutionMode,
     FileChangeRecord,
     GroundTruthReceipt,
     ModelSelectionMode,
@@ -51,6 +53,7 @@ from gembridge.core.snapshots import CASSnapshotStore, sha256_bytes, sha256_file
 __all__ = [
     "DEFAULT_OUTPUT_MAX_BYTES",
     "DEFAULT_RING_MAX_BYTES",
+    "IN_FLIGHT_TASK_STATUSES",
     "RECEIPT_MAX_BYTES",
     "AccountSlotConfig",
     "AppConfig",
@@ -63,6 +66,7 @@ __all__ = [
     "CommandRecord",
     "CompactedOutput",
     "DockerOptions",
+    "ExecutionMode",
     "FileChangeRecord",
     "GroundTruthLedger",
     "GroundTruthReceipt",

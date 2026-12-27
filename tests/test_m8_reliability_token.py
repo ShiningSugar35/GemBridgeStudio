@@ -178,8 +178,8 @@ async def test_ralph_loop_grace_cooldown_and_real_continue(
     out4 = await sup.step_mission(  # type: ignore[arg-type]
         rec.mission_id, cdp, session_id="s1", last_tool_call_at=1070.0
     )
-    assert out4.turn == 2 and len(prompts) == 2
-    assert out4.checkpoints[-1]["action"] == "auto_continue_sent"
+    assert out4.turn == 2
+    assert out4.checkpoints[-1]["action"] == "fresh_tab_handoff"
 
 
 async def test_cdp_client_js_fixes_and_send_continue(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -376,9 +376,9 @@ async def test_public_alias_tools_compact_json_and_prehydration(tmp_path: Path) 
     app = create_app(hub)
     transport = httpx.ASGITransport(app=app)
 
-    assert len(list_tools_for_scope("hub")) == 18
+    assert len(list_tools_for_scope("hub")) == 20
     pub_defs = list_tools_for_scope("hub", is_public_alias=True)
-    assert len(pub_defs) == 17
+    assert len(pub_defs) == 16
     assert "dispatch_autonomous_mission" not in {t["name"] for t in pub_defs}
     read_files_spec = next(s for s in pub_defs if s["name"] == "read_files")
     item_props = read_files_spec["inputSchema"]["properties"]["files"]["items"]["properties"]
@@ -388,10 +388,10 @@ async def test_public_alias_tools_compact_json_and_prehydration(tmp_path: Path) 
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18765") as c:
         pub_list = await c.post("/mcp?token=hub-k", json=_rpc("tools/list"))
         pub_names = {t["name"] for t in pub_list.json()["result"]["tools"]}
-        assert len(pub_names) == 17 and "dispatch_autonomous_mission" not in pub_names
+        assert len(pub_names) == 16 and "dispatch_autonomous_mission" not in pub_names
 
         hub_list = await c.post("/mcp/hub/hub-k", json=_rpc("tools/list"))
-        assert len(hub_list.json()["result"]["tools"]) == 18
+        assert len(hub_list.json()["result"]["tools"]) == 20
 
         compact_r = await c.post(
             "/mcp/hub/hub-k",
