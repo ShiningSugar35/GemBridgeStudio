@@ -1,4 +1,4 @@
-"""MCP 2026 tool catalog, strict schemas, annotations, and profile filtering."""
+"""MCP 2026 tool catalog, strict schemas, annotations, and worker/profile filtering."""
 
 from __future__ import annotations
 
@@ -19,10 +19,21 @@ READ_ONLY_TOOL_NAMES = frozenset(
         "list_bg_tasks",
         "list_snapshots",
         "read_files",
+        "batch_workspace_ops",
     }
 )
 
-WORKER_ONLY_TOOLS = frozenset({"get_pending_task", "report_task_done"})
+WORKER_ONLY_TOOLS = frozenset(
+    {"get_pending_task", "report_task_done", "save_task_checkpoint"}
+)
+HOST_ONLY_TOOLS = frozenset(
+    {
+        "dispatch_autonomous_mission",
+        "get_task_status",
+        "list_snapshots",
+        "rollback_changeset",
+    }
+)
 PROFILE_HIDDEN: dict[str, frozenset[str]] = {"dev": WORKER_ONLY_TOOLS}
 
 
@@ -119,7 +130,7 @@ def _tool(
 
 
 def build_tool_catalog() -> list[ToolSpec]:
-    """Return the authoritative 18-tool MCP catalog."""
+    """Return the authoritative 20-tool MCP catalog."""
     backend = _s("Optional backend id from list_workspaces; omit for primary local root.")
     tools: list[ToolSpec] = []
     tools.append(
@@ -202,6 +213,60 @@ def build_tool_catalog() -> list[ToolSpec]:
     )
     tools.append(
         _tool(
+            "batch_workspace_ops",
+            "Batch Workspace Read Operations",
+            "Execute up to 12 read-only ops (list_tree, search_code, read_file, git_status_diff) "
+            "in 1 MCP call under a shared byte budget.",
+            {
+                "ops": {
+                    "type": "array",
+                    "description": "Ordered read-only sub-operations (1-12).",
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "items": _obj(
+                        {
+                            "op": _s(
+                                "Read-only sub-operation kind.",
+                                enum=["list_tree", "search_code", "read_file", "git_status_diff"],
+                            ),
+                            "backend_id": backend,
+                            "path": _s("Target file or directory path."),
+                            "query": _s("Search text or regex for search_code."),
+                            "regex": _b("Regex search flag.", default=False),
+                            "case_sensitive": _b("Case-sensitive search flag.", default=False),
+                            "max_matches": _i("Maximum search matches 1-200.", minimum=1, maximum=200),
+                            "glob": _s("Filename glob filter for search_code."),
+                            "context_lines": _i("Context lines (0-5).", minimum=0, maximum=5),
+                            "include_hidden": _b("Include dot files.", default=False),
+                            "max_depth": _i("Tree depth 1-10.", minimum=1, maximum=10),
+                            "max_entries": _i("Tree entries 1-500.", minimum=1, maximum=500),
+                            "start_line": _i("First 1-based line for read_file.", minimum=1),
+                            "end_line": _i("Last 1-based line for read_file.", minimum=1),
+                            "max_bytes": _i("Per-op byte cap.", minimum=256, maximum=32768),
+                            "show_line_numbers": _b("Prefix line numbers.", default=True),
+                            "mode": _s("read_file mode.", enum=["text", "outline"]),
+                            "max_symbols": _i("Max outline symbols.", minimum=1, maximum=500),
+                            "cwd": _s("Working directory for git_status_diff."),
+                            "include_diff": _b("Include git diff.", default=True),
+                            "stat_only": _b("Use git diff --stat.", default=False),
+                        },
+                        ["op"],
+                    ),
+                },
+                "backend_id": backend,
+                "max_bytes": _i(
+                    "Shared total byte budget across all sub-operations.",
+                    minimum=256,
+                    maximum=32768,
+                    default=16384,
+                ),
+            },
+            ["ops"],
+            ro=True,
+        )
+    )
+    tools.append(
+        _tool(
             "get_task_status",
             "Get Task Status",
             "Query a task or mission status and its verified receipt.",
@@ -214,13 +279,27 @@ def build_tool_catalog() -> list[ToolSpec]:
         _tool(
             "get_pending_task",
             "Get Pending Task",
-            "Worker-only: fetch and optionally claim the next pending TaskCapsule. "
-            "claim=true mutates persisted task state.",
+            "Worker-only: fetch and optionally claim the assigned pending/handoff TaskCapsule.",
             {
                 "task_id": _s("Optional specific task id."),
                 "claim": _b("Claim the task (sets status running); false peeks only.", default=True),
+                "checkpoint_note": _s("Optional concise progress note saved to task metadata."),
             },
             ro=False,
+        )
+    )
+    tools.append(
+        _tool(
+            "save_task_checkpoint",
+            "Save Task Checkpoint",
+            "Worker-only: record concise progress & remaining steps before a fresh-tab handoff.",
+            {
+                "task_id": _s("Optional task id (auto-resolved from active session if omitted)."),
+                "next_steps": _s("Short handoff note describing completed work and next steps."),
+            },
+            ["next_steps"],
+            ro=False,
+            idem=True,
         )
     )
     options = {
@@ -271,7 +350,11 @@ def build_tool_catalog() -> list[ToolSpec]:
                 "cwd": _s("Working directory relative to a root."),
                 "timeout_s": _num("Timeout in seconds (1-600).", minimum=1, maximum=600),
                 "task_id": _s("Optional task id for ground-truth ledger."),
-                "shell": _s("Shell on Windows: auto, powershell, pwsh, cmd, bash.", enum=["auto", "powershell", "pwsh", "cmd", "bash"], default="auto"),
+                "shell": _s(
+                    "Shell on Windows: auto, powershell, pwsh, cmd, bash.",
+                    enum=["auto", "powershell", "pwsh", "cmd", "bash"],
+                    default="auto",
+                ),
             },
             ["command"],
             ro=False,
@@ -297,7 +380,11 @@ def build_tool_catalog() -> list[ToolSpec]:
             "Worker-only: complete a delegated task and compute a <=3 KB Ground-Truth receipt.",
             {
                 "task_id": _s("Task id to complete."),
-                "status": _s("Outcome status.", enum=["completed", "failed", "needs_human", "paused"], default="completed"),
+                "status": _s(
+                    "Outcome status.",
+                    enum=["completed", "failed", "needs_human", "paused"],
+                    default="completed",
+                ),
                 "summary": _s("Short summary of the result.", default=""),
             },
             ["task_id"],
@@ -309,18 +396,38 @@ def build_tool_catalog() -> list[ToolSpec]:
         _tool(
             "dispatch_autonomous_mission",
             "Dispatch Autonomous Mission",
-            "Queue an autonomous mission for a Gemini Web worker; returns quota_exhausted "
-            "fallback_to_host=true when no usable Gemini quota remains.",
+            "Queue an autonomous mission for a Gemini Web worker; defaults to Chat + Temporary Chat "
+            "mode and returns quota_exhausted fallback_to_host=true when no usable quota remains.",
             {
                 "title": _s("Short mission title."),
                 "instructions": _s("Full task instructions."),
                 "backend_id": backend,
                 "project_id": _s("Project/tab group id.", default="default"),
-                "context_files": {"type": "array", "description": "Optional context file paths.", "items": {"type": "string"}},
+                "context_files": {
+                    "type": "array",
+                    "description": "Optional context file paths.",
+                    "items": {"type": "string"},
+                },
                 "task_weight": _s("Routing weight.", enum=["fast", "deep"], default="deep"),
+                "execution_mode": _s(
+                    "Gemini Web mode: 'chat' (default, Temporary Chat, saves microVM quota) or 'task'.",
+                    enum=["chat", "task"],
+                    default="chat",
+                ),
+                "expected_duration_s": _num(
+                    "Optional expected duration in seconds (60-1800) for adaptive supervision pacing.",
+                    minimum=60,
+                    maximum=1800,
+                ),
                 "max_turns": _i("Maximum supervision turns (1-50).", minimum=1, maximum=50, default=12),
-                "acceptance_command": _s("Optional shell command enforced by report_task_done before completion is accepted (must exit 0)."),
-                "scope_paths": {"type": "array", "description": "Optional relative/absolute path prefixes this task is allowed to modify.", "items": {"type": "string"}},
+                "acceptance_command": _s(
+                    "Optional shell command enforced by report_task_done before completion is accepted (must exit 0)."
+                ),
+                "scope_paths": {
+                    "type": "array",
+                    "description": "Optional relative/absolute path prefixes this task is allowed to modify.",
+                    "items": {"type": "string"},
+                },
             },
             ["instructions"],
             ro=False,
@@ -432,12 +539,15 @@ def list_tools_for_scope(
 ) -> list[dict[str, Any]]:
     """Return MCP Tool definitions visible on an endpoint and optional profile.
 
-    When reached via the /mcp public alias (web connector), hide dispatch_autonomous_mission
-    to prevent recursive self-delegation and save schema tokens; /mcp/hub keeps all 18 tools.
+    Worker endpoints (scope='worker') and public connector alias (/mcp when not profile='dev')
+    hide host-only management/snapshot tools to minimize per-turn Gemini schema token cost.
     """
-    hidden = set(PROFILE_HIDDEN.get((profile or "").strip().lower(), frozenset()))
+    prof = (profile or "").strip().lower()
+    hidden = set(PROFILE_HIDDEN.get(prof, frozenset()))
     if is_public_alias:
         hidden.add("dispatch_autonomous_mission")
+    if scope == "worker" or (is_public_alias and prof != "dev"):
+        hidden.update(HOST_ONLY_TOOLS)
     return [
         spec.to_mcp_dict()
         for spec in TOOL_CATALOG

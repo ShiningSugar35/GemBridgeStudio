@@ -1,4 +1,4 @@
-"""Single-port multiplexed Streamable HTTP MCP Hub + FlightRecorder."""
+"""Single-port multiplexed Streamable HTTP MCP Hub + FlightRecorder (with 128 KB reverse tail)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 
 from gembridge import __version__
 from gembridge.backends.base import ExecutionBackend
-from gembridge.core.models import utc_now_iso
+from gembridge.core.models import IN_FLIGHT_TASK_STATUSES, utc_now_iso
 from gembridge.core.security import SecurityError, redact_secrets
 from gembridge.gateway.auth import CapabilityAuth, create_oauth_router, issuer_from_request
 from gembridge.gateway.catalog import ToolScope, list_tools_for_scope
@@ -31,10 +31,12 @@ MODERN_PROTOCOL_VERSION = "2026-07-28"
 SUPPORTED_PROTOCOL_VERSIONS = (MODERN_PROTOCOL_VERSION, DEFAULT_PROTOCOL_VERSION)
 STRUCTURED_CONTENT_MAX_BYTES = 4096
 DEFAULT_FLIGHT_MAX_BYTES = 4 * 1024 * 1024  # 4 MB rotating JSONL
+FLIGHT_TAIL_READ_MAX_BYTES = 128 * 1024  # 128 KB bounded tail window
+MAX_WAIT_TIMEOUT_S = 600.0
 
 
 class FlightRecorder:
-    """Thread-safe 4 MB rotating masked JSONL flight log."""
+    """Thread-safe 4 MB rotating masked JSONL flight log with bounded 128 KB tail reader."""
 
     def __init__(
         self,
@@ -75,6 +77,49 @@ class FlightRecorder:
             with self.log_path.open("ab") as fh:
                 fh.write(encoded)
 
+    @staticmethod
+    def _read_file_tail_lines(path: Path, max_bytes: int) -> tuple[list[bytes], int]:
+        if not path.is_file() or max_bytes <= 0:
+            return [], 0
+        size = path.stat().st_size
+        if size <= 0:
+            return [], 0
+        offset = max(0, size - max_bytes)
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read(max_bytes)
+        if offset > 0:
+            nl = chunk.find(b"\n")
+            chunk = chunk[nl + 1 :] if nl >= 0 else b""
+        lines = [ln for ln in chunk.splitlines() if ln.strip()]
+        return lines, min(size, max_bytes)
+
+    def tail(self, limit: int = 150) -> list[dict[str, Any]]:
+        """Read up to `limit` newest JSONL entries using at most 128 KB of tail I/O."""
+        cap = max(1, min(500, int(limit)))
+        budget = FLIGHT_TAIL_READ_MAX_BYTES
+        raw_lines: list[bytes] = []
+        with self._lock:
+            primary_lines, used = self._read_file_tail_lines(self.log_path, budget)
+            budget = max(0, budget - used)
+            if len(primary_lines) < cap and budget > 0:
+                bak1 = self.log_path.with_name(f"{self.log_path.name}.1")
+                older_lines, _ = self._read_file_tail_lines(bak1, budget)
+                raw_lines.extend(older_lines)
+            raw_lines.extend(primary_lines)
+
+        out: list[dict[str, Any]] = []
+        for raw in reversed(raw_lines):
+            if len(out) >= cap:
+                break
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                out.append(parsed)
+        return out
+
 
 def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {
@@ -86,6 +131,33 @@ def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 def _rpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _summarize_tool_args_for_log(args: Any) -> dict[str, Any]:
+    """Keep flight log entries compact without bloating flight.jsonl with full file writes."""
+    if not isinstance(args, dict):
+        return {}
+    compact: dict[str, Any] = {}
+    for k, v in args.items():
+        if k in ("content", "patch") and isinstance(v, str) and len(v) > 160:
+            compact[k] = f"<{len(v)} chars>"
+        elif k == "operations" and isinstance(v, list):
+            compact[k] = [
+                {"op": item.get("op"), "path": item.get("path")}
+                for item in v[:12]
+                if isinstance(item, dict)
+            ]
+        elif k == "ops" and isinstance(v, list):
+            compact[k] = [
+                {"op": item.get("op"), "path": item.get("path") or item.get("query")}
+                for item in v[:12]
+                if isinstance(item, dict)
+            ]
+        elif isinstance(v, str) and len(v) > 240:
+            compact[k] = v[:240] + "..."
+        else:
+            compact[k] = v
+    return compact
 
 
 class GemBridgeHub:
@@ -125,6 +197,11 @@ class GemBridgeHub:
                 else None
             )
         )
+        self.task_store.add_state_listener(self.record_event)
+
+    def record_event(self, event: str, payload: dict[str, Any]) -> None:
+        if self.flight is not None:
+            self.flight.record(event, payload)
 
     @property
     def instance_id(self) -> str:
@@ -140,6 +217,7 @@ class GemBridgeHub:
         worker_slot: str | None = None,
         profile: str | None = None,
         protocol_header: str | None = None,
+        mcp_session_id: str | None = None,
         is_public_alias: bool = False,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Dispatch a single MCP JSON-RPC 2.0 request. Returns (response_or_none, session_id)."""
@@ -152,7 +230,6 @@ class GemBridgeHub:
         if not isinstance(params, dict):
             return _rpc_error(req_id, -32602, "params must be an object."), None
 
-        # Notifications carry no id and expect no JSON-RPC body
         if "id" not in msg or method == "notifications/initialized":
             return None, None
 
@@ -235,11 +312,11 @@ class GemBridgeHub:
                     {
                         "scope": scope,
                         "worker_slot": worker_slot,
+                        "mcp_session_id": (mcp_session_id or "")[:12] or None,
                         "tool": tool_name,
-                        "arguments": tool_args,
+                        "arguments": _summarize_tool_args_for_log(tool_args),
                     },
                 )
-            # Enforce scope/profile visibility
             visible_names = {
                 t["name"]
                 for t in list_tools_for_scope(
@@ -261,6 +338,7 @@ class GemBridgeHub:
                     tool_name,
                     tool_args,
                     worker_slot=worker_slot,
+                    mcp_session_id=mcp_session_id,
                 )
                 content: list[dict[str, Any]] = []
                 if isinstance(output, dict) and output.get("kind") == "image" and output.get("image_base64"):
@@ -269,18 +347,31 @@ class GemBridgeHub:
                     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                     content = [
                         {"type": "text", "text": text},
-                        {"type": "image", "data": image_b64, "mimeType": str(payload.get("mime_type") or "image/png")},
+                        {
+                            "type": "image",
+                            "data": image_b64,
+                            "mimeType": str(payload.get("mime_type") or "image/png"),
+                        },
                     ]
                     structured: dict[str, Any] | None = payload
                 else:
                     text = json.dumps(output, ensure_ascii=False, separators=(",", ":"))
                     content = [{"type": "text", "text": text}]
-                    structured = output if len(text.encode("utf-8")) <= STRUCTURED_CONTENT_MAX_BYTES else None
+                    structured = (
+                        output
+                        if len(text.encode("utf-8")) <= STRUCTURED_CONTENT_MAX_BYTES
+                        else None
+                    )
                 result: dict[str, Any] = {"content": content, "isError": False}
                 if structured is not None:
                     result["structuredContent"] = structured
                 return _rpc_result(req_id, result), None
             except (ChangesetConflictError, SecurityError) as exc:
+                if self.flight is not None:
+                    self.flight.record(
+                        "tools/error",
+                        {"tool": tool_name, "error": redact_secrets(str(exc))[:240]},
+                    )
                 return (
                     _rpc_result(
                         req_id,
@@ -292,6 +383,11 @@ class GemBridgeHub:
                     None,
                 )
             except Exception as exc:  # noqa: BLE001 - surface tool failures as MCP isError
+                if self.flight is not None:
+                    self.flight.record(
+                        "tools/error",
+                        {"tool": tool_name, "error": redact_secrets(str(exc))[:240]},
+                    )
                 return (
                     _rpc_result(
                         req_id,
@@ -310,6 +406,8 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
     """Create the single-port FastAPI Streamable HTTP MCP gateway app."""
     app = FastAPI(title="GemBridge Studio Gateway", version=__version__)
     app.state.hub = hub
+    app.state.shutting_down = False
+    app.state.shutdown_event = None
     app.include_router(create_oauth_router(hub.auth))
 
     def _unauthorized(request: Request, resource_path: str) -> HTTPException:
@@ -324,7 +422,19 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
         )
 
     @app.get("/health")
-    async def health(request: Request) -> dict[str, Any]:
+    async def health(request: Request) -> JSONResponse:
+        cors = {"Access-Control-Allow-Origin": "*"}
+        if getattr(app.state, "shutting_down", False):
+            return JSONResponse(
+                {
+                    "status": "shutting_down",
+                    "service": "gembridge",
+                    "version": __version__,
+                    "instance_id": hub.instance_id,
+                },
+                status_code=503,
+                headers=cors,
+            )
         public: dict[str, Any] = {
             "status": "ok",
             "service": "gembridge",
@@ -332,16 +442,21 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             "instance_id": hub.instance_id,
         }
         if not request_is_loopback(request):
-            # Public tunnel callers only learn liveness; no workspace/task details.
-            return public
-        return {
-            **public,
-            "workspaces": list(hub.backends.keys()),
-            "pending_tasks": hub.task_store.pending_count(),
-            "active_missions": sum(
-                1 for m in hub.task_store.list_missions() if m.status in ("queued", "running")
-            ),
-        }
+            return JSONResponse(public, headers=cors)
+        active_mission_states = ("queued", *IN_FLIGHT_TASK_STATUSES)
+        return JSONResponse(
+            {
+                **public,
+                "workspaces": list(hub.backends.keys()),
+                "pending_tasks": hub.task_store.pending_count(),
+                "active_missions": sum(
+                    1
+                    for m in hub.task_store.list_missions()
+                    if m.status in active_mission_states
+                ),
+            },
+            headers=cors,
+        )
 
     async def _dispatch_mcp(
         request: Request,
@@ -358,6 +473,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             return JSONResponse(_rpc_error(None, -32700, "Parse error."), status_code=400)
 
         protocol_header = request.headers.get("mcp-protocol-version")
+        active_sid = request.headers.get("mcp-session-id") or None
         headers: dict[str, str] = {}
         if isinstance(payload, list):
             responses = []
@@ -368,9 +484,11 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
                     worker_slot=worker_slot,
                     profile=profile,
                     protocol_header=protocol_header,
+                    mcp_session_id=active_sid,
                     is_public_alias=is_public_alias,
                 )
                 if sid:
+                    active_sid = sid
                     headers["Mcp-Session-Id"] = sid
                 if resp is not None:
                     responses.append(resp)
@@ -384,6 +502,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             worker_slot=worker_slot,
             profile=profile,
             protocol_header=protocol_header,
+            mcp_session_id=active_sid,
             is_public_alias=is_public_alias,
         )
         if sid:
@@ -431,7 +550,9 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
         )
         if not ok:
             raise _unauthorized(request, f"/mcp/worker-{slot}")
-        return await _dispatch_mcp(request, scope="worker", worker_slot=slot, profile=request.query_params.get("profile"))
+        return await _dispatch_mcp(
+            request, scope="worker", worker_slot=slot, profile=request.query_params.get("profile")
+        )
 
     @app.delete("/mcp/worker-{slot}/{path_key}")
     @app.delete("/mcp/worker-{slot}")
@@ -489,12 +610,11 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
         )
         if not ok:
             raise _unauthorized(request, "/mcp")
-        # Stateless JSON-RPC over POST only; no server-initiated SSE stream.
         return Response(status_code=405, headers={"Allow": "POST, DELETE"})
 
     @app.post("/api/tasks/wait")
     async def api_wait_for_tasks(request: Request) -> JSONResponse:
-        """Event-driven long-wait endpoint (hub-auth only) for local stdio bridge."""
+        """Event-driven long-wait endpoint (hub-auth only, up to 600s) for local stdio bridge."""
         ok = hub.auth.validate_hub(
             None,
             query_token=request.query_params.get("token"),
@@ -518,7 +638,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             timeout_s = float(body.get("timeout_s", 120.0))
         except (TypeError, ValueError):
             timeout_s = 120.0
-        timeout_s = min(300.0, max(0.0, timeout_s))
+        timeout_s = min(MAX_WAIT_TIMEOUT_S, max(0.0, timeout_s))
         result = await hub.task_store.wait_for_tasks(task_ids, timeout_s=timeout_s)
         return JSONResponse(result)
 

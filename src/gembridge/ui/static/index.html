@@ -124,7 +124,7 @@
       <div class="card">
         <div class="card-head">
           <h2>Gemini 账号池</h2>
-          <button id="btn-rotate-key" class="btn ghost small">重置 Hub 密钥</button>
+          <button id="btn-toggle-session-limit" class="btn danger-solid small" type="button">解除单项目单会话限制</button>
         </div>
         <div class="form-row">
           <button id="btn-add-acct" class="btn primary">添加账号</button>
@@ -152,10 +152,18 @@
       <div class="two-col">
         <div class="card">
           <div class="card-head">
-            <h2>快照与回滚</h2>
-            <button id="btn-refresh-snaps" class="btn ghost small">刷新</button>
+            <h2>日志</h2>
+            <div class="log-toolbar">
+              <div class="log-filters" role="tablist" aria-label="日志筛选">
+                <button class="log-pill active" data-log-cat="all" type="button">全部</button>
+                <button class="log-pill" data-log-cat="task" type="button">任务</button>
+                <button class="log-pill" data-log-cat="tool" type="button">工具</button>
+                <button class="log-pill" data-log-cat="error" type="button">异常</button>
+              </div>
+              <button id="btn-refresh-logs" class="btn ghost small" type="button">刷新</button>
+            </div>
           </div>
-          <div id="snapshots-list" class="list-box">暂无快照记录。</div>
+          <div id="logs-list" class="list-box log-list">暂无日志记录。</div>
         </div>
         <div class="card">
           <div class="card-head">

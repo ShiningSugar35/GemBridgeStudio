@@ -24,7 +24,7 @@ from gembridge.browser import (
     classify_and_select_model,
     evaluate_auto_allow_candidate,
     install_auto_allow_via_cdp,
-    pick_highest_thinking_tier,
+    match_custom_model_label,
     pointer_width_bits,
 )
 from gembridge.core import AccountSlotConfig, TaskCapsule
@@ -262,32 +262,28 @@ async def test_shadow_dom_auto_allow_scoping() -> None:
 def test_dynamic_auto_vs_custom_model_selection() -> None:
     caps = AccountCapabilities(
         models=[
-            DiscoveredModel(label="Gemini Flash", thinking_tiers=["Low", "Medium"]),
-            DiscoveredModel(label="Gemini Pro", thinking_tiers=["Low", "Medium", "High", "XHigh"]),
+            DiscoveredModel(label="Gemini Flash"),
+            DiscoveredModel(label="Gemini Pro"),
+            DiscoveredModel(label="4 Carbon"),
         ]
     )
-    assert pick_highest_thinking_tier(["Low", "Medium", "High", "XHigh"]) == "XHigh"
-    assert pick_highest_thinking_tier(["Tier Alpha", "Tier Omega"]) == "Tier Omega"
+    assert match_custom_model_label("geminipro", [m.label for m in caps.models]) == "Gemini Pro"
+    assert match_custom_model_label("4carbon", [m.label for m in caps.models]) == "4 Carbon"
+    assert match_custom_model_label("Carbon", [m.label for m in caps.models]) == "4 Carbon"
 
-    # Auto deep -> Pro + highest tier (XHigh)
     deep_sel = classify_and_select_model(caps, mode="auto", task_weight="deep")
     assert deep_sel.model_label == "Gemini Pro"
-    assert deep_sel.thinking_tier == "XHigh"
 
-    # Auto fast -> Flash + highest tier supported by Flash (Medium)
     fast_sel = classify_and_select_model(caps, mode="auto", task_weight="fast")
     assert fast_sel.model_label == "Gemini Flash"
-    assert fast_sel.thinking_tier == "Medium"
 
     # Custom explicit pin
     custom_sel = classify_and_select_model(
         caps,
         mode="custom",
-        custom_model_label="Gemini Pro",
-        custom_thinking_tier="Low",
+        custom_model_label="GeminiPro",
     )
     assert custom_sel.model_label == "Gemini Pro"
-    assert custom_sel.thinking_tier == "Low"
 
     # Custom without explicit model fails cleanly
     with pytest.raises(ValueError, match="requires an explicit"):
@@ -337,8 +333,8 @@ async def test_multi_account_pool_tab_mux_hibernation_and_ralph_loop(tmp_path: P
     # Dispatch selects model + highest tier + injects short trigger
     res = await pool.dispatch_task("acct_a", tasks[0])
     assert res["status"] == "dispatched"
-    assert res["model"] == "Gemini Pro"
-    assert res["thinking_tier"] == "XHigh"
+    assert res["model"] is None
+    assert res["execution_mode"] == "chat"
     assert len(res["trigger"]) <= 80
 
     # Idle hibernation flushes via Browser.close

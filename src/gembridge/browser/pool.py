@@ -1,4 +1,4 @@
-"""Multi-account Gemini Web worker pool, tab multiplexing, hibernation, and Ralph-Loop."""
+"""Multi-account Gemini Web worker pool, 5-tab concurrency, hibernation, and 2-turn Ralph-Loop."""
 
 from __future__ import annotations
 
@@ -8,20 +8,59 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from gembridge.browser.auto_allow import install_auto_allow_via_cdp
 from gembridge.browser.cdp_client import (
     AccountCapabilities,
     CDPClient,
-    classify_and_select_model,
     wait_for_cdp_debugger_url,
 )
 from gembridge.browser.isolator import DesktopIsolator, IsolatedProcess
 from gembridge.browser.resolver import BrowserEnvironmentResolver
 from gembridge.browser.usage import UsageSnapshot
-from gembridge.core.models import AccountSlotConfig, TaskCapsule
-from gembridge.gateway.tools import MissionRecord, TaskRuntimeStore
+from gembridge.core.models import IN_FLIGHT_TASK_STATUSES, AccountSlotConfig, TaskCapsule
+
+if TYPE_CHECKING:
+    from gembridge.gateway.tools import MissionRecord, TaskRuntimeStore
+
+
+def is_clean_blank_gemini_url(url: str | None) -> bool:
+    """Return True ONLY for the initial blank https://gemini.google.com/app landing URL.
+
+    Never returns True for historical conversation URLs such as /app/<chat_id>.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if (parsed.hostname or "").lower() != "gemini.google.com":
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    norm_path = (parsed.path or "").rstrip("/")
+    return norm_path == "/app"
+
+
+def compute_stuck_timeout_s(
+    capsule: TaskCapsule | None = None,
+    mission: Any | None = None,
+) -> float:
+    """Compute dynamic stuck-generation timeout (>= 360s; >= 900s in task mode)."""
+    exp = getattr(capsule, "expected_duration_s", None)
+    if exp is None and mission is not None:
+        exp = getattr(mission, "expected_duration_s", None)
+    mode = getattr(capsule, "execution_mode", None) or getattr(mission, "execution_mode", "chat")
+    base = max(360.0, float(exp or 240.0) * 2.5)
+    if str(mode or "chat").lower() == "task":
+        base = max(900.0, base)
+    return base
 
 
 @dataclass(slots=True)
@@ -29,10 +68,14 @@ class TabSession:
     account_id: str
     project_id: str
     target_id: str
+    tab_key: str = ""
+    task_id: str | None = None
     chat_url: str = "https://gemini.google.com/app"
     session_id: str | None = None
     last_used_at: float = field(default_factory=time.monotonic)
     tool_calls: int = 0
+    turn_tool_calls: int = 0
+    tab_turns: int = 0
     completed_tasks: int = 0
 
 
@@ -45,6 +88,7 @@ class WorkerSlotState:
     cdp_client: CDPClient | None = None
     capabilities: AccountCapabilities | None = None
     tabs: dict[str, TabSession] = field(default_factory=dict)
+    ui_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_active_at: float = field(default_factory=time.monotonic)
     hibernated: bool = True
     needs_human: bool = False
@@ -67,7 +111,7 @@ DebuggerURLResolver = Callable[[int], Awaitable[str]]
 
 
 class MultiAccountWorkerPool:
-    """Manages isolated Gemini account browser slots with tab multiplexing and hibernation."""
+    """Manages isolated Gemini account browser slots with 5-tab concurrency and hibernation."""
 
     def __init__(
         self,
@@ -81,6 +125,8 @@ class MultiAccountWorkerPool:
         app_names: list[str] | None = None,
         max_tab_tool_calls: int = 36,
         max_tab_tasks: int = 3,
+        unlock_single_project_session_limit: bool = False,
+        max_concurrent_tabs_per_account: int = 5,
         storage_root: Path | str | None = None,
     ) -> None:
         self.storage_root: Path | None = Path(storage_root) if storage_root is not None else None
@@ -95,8 +141,72 @@ class MultiAccountWorkerPool:
         self.app_names = list(app_names or ["GemBridge"])
         self.max_tab_tool_calls = max(1, int(max_tab_tool_calls))
         self.max_tab_tasks = max(1, int(max_tab_tasks))
+        self.unlock_single_project_session_limit = bool(unlock_single_project_session_limit)
+        self.max_concurrent_tabs_per_account = max(
+            1, min(10, int(max_concurrent_tabs_per_account))
+        )
+        self._background_visible = False
         self.running_task_provider: Callable[[], list[Any]] | None = None
         self.slots: dict[str, WorkerSlotState] = {}
+
+    def set_session_limit_policy(
+        self, *, unlocked: bool, max_tabs: int | None = None
+    ) -> None:
+        """Hot-update single-project session limit toggle and per-account tab ceiling."""
+        self.unlock_single_project_session_limit = bool(unlocked)
+        if max_tabs is not None:
+            self.max_concurrent_tabs_per_account = max(1, min(10, int(max_tabs)))
+
+    def is_background_visible(self) -> bool:
+        """Return True when background worker windows are toggled to visible mode."""
+        if any(s.visible and not s.hibernated for s in self.slots.values()):
+            return True
+        return self._background_visible
+
+    async def set_all_visibility(self, visible: bool) -> bool:
+        """Switch active (or wake enabled) worker browser windows between visible and hidden."""
+        self._background_visible = bool(visible)
+        targets = [
+            aid
+            for aid, s in self.slots.items()
+            if s.config.enabled and not s.paused
+        ]
+        for aid in targets:
+            slot = self.slots.get(aid)
+            if slot is None:
+                continue
+            if slot.hibernated:
+                if visible:
+                    with contextlib.suppress(Exception):
+                        await self.ensure_started(aid, visible=True)
+                continue
+            if bool(slot.visible) != bool(visible):
+                with contextlib.suppress(Exception):
+                    await self.switch_account_visibility(aid, visible=visible)
+        return self._background_visible
+
+    def tab_key_for(self, project_id: str, task_id: str | None = None) -> str:
+        if self.unlock_single_project_session_limit and task_id:
+            return f"{project_id}::{task_id}"
+        return project_id
+
+    def get_tab_for_task(
+        self,
+        account_id: str,
+        project_id: str,
+        task_id: str | None = None,
+    ) -> TabSession | None:
+        slot = self.slots.get(account_id)
+        if slot is None:
+            return None
+        if task_id:
+            isolated = slot.tabs.get(f"{project_id}::{task_id}")
+            if isolated is not None:
+                return isolated
+            for tab in slot.tabs.values():
+                if tab.task_id == task_id:
+                    return tab
+        return slot.tabs.get(project_id)
 
     def _allocate_port(self, requested: int | None) -> int:
         used = {s.cdp_port for s in self.slots.values()}
@@ -169,6 +279,7 @@ class MultiAccountWorkerPool:
                 )
                 if (
                     not visible
+                    and not self._background_visible
                     and is_currently_visible
                     and not slot.needs_human
                     and self._cdp_factory is None
@@ -236,11 +347,11 @@ class MultiAccountWorkerPool:
                     slot.config.email = info.account_email
                 if info.profile_path:
                     slot.config.profile_dir = info.profile_path
-                caps = await old_client.discover_account_models(session_id=page_sid)
-                if caps.account_email and not slot.config.email:
-                    slot.config.email = caps.account_email
-                if caps.models:
-                    slot.capabilities = caps
+                detect_fn = getattr(old_client, "detect_signed_in_email", None)
+                if callable(detect_fn):
+                    detected = await detect_fn(session_id=page_sid)
+                    if detected and not slot.config.email:
+                        slot.config.email = detected
             except (OSError, RuntimeError, ValueError):
                 pass
 
@@ -286,23 +397,25 @@ class MultiAccountWorkerPool:
         account_id: str | None,
         project_id: str,
         *,
+        task_id: str | None = None,
         tool_calls_delta: int = 0,
         task_completed: bool = False,
     ) -> None:
-        """Accumulate per-tab tool/task counters used for context-rot rotation."""
+        """Accumulate per-tab and per-turn tool/task counters."""
         if not account_id:
             return
-        slot = self.slots.get(account_id)
-        if slot is None:
-            return
-        tab = slot.tabs.get(project_id)
+        tab = self.get_tab_for_task(account_id, project_id, task_id)
         if tab is None:
             return
-        tab.tool_calls += max(0, int(tool_calls_delta))
+        delta = max(0, int(tool_calls_delta))
+        tab.tool_calls += delta
+        tab.turn_tool_calls += delta
         if task_completed:
             tab.completed_tasks += 1
 
-    def _has_other_running_for_project(self, account_id: str, project_id: str) -> bool:
+    def _has_other_running_for_project(
+        self, account_id: str, project_id: str, *, exclude_task_id: str | None = None
+    ) -> bool:
         provider = self.running_task_provider
         if provider is None:
             return False
@@ -311,10 +424,13 @@ class MultiAccountWorkerPool:
         except Exception:  # noqa: BLE001 - provider failure must not block tab ops
             return False
         for t in running or []:
+            tid = getattr(t, "task_id", None)
+            if exclude_task_id and tid == exclude_task_id:
+                continue
             if (
                 getattr(t, "account_id", None) == account_id
                 and getattr(t, "project_id", None) == project_id
-                and getattr(t, "status", None) == "running"
+                and getattr(t, "status", None) in IN_FLIGHT_TASK_STATUSES
             ):
                 return True
         return False
@@ -326,8 +442,12 @@ class MultiAccountWorkerPool:
         account_id: str,
         project_id: str,
         chat_url: str,
+        *,
+        tab_key: str | None = None,
+        task_id: str | None = None,
     ) -> TabSession:
         assert slot.cdp_client is not None
+        key = tab_key or project_id
         session_id = await slot.cdp_client.attach_to_target(target_id)
         await slot.cdp_client.install_visibility_lock(session_id=session_id)
         await install_auto_allow_via_cdp(slot.cdp_client, self.app_names, session_id=session_id)
@@ -335,24 +455,62 @@ class MultiAccountWorkerPool:
             account_id=account_id,
             project_id=project_id,
             target_id=target_id,
+            tab_key=key,
+            task_id=task_id,
             chat_url=chat_url,
             session_id=session_id,
         )
-        slot.tabs[project_id] = session
+        slot.tabs[key] = session
         slot.last_active_at = session.last_used_at
         return session
+
+    async def close_task_tab(
+        self,
+        account_id: str | None,
+        project_id: str,
+        task_id: str | None = None,
+        *,
+        chat_url: str = "https://gemini.google.com/app",
+    ) -> bool:
+        """Close a task's tab cleanly while keeping 1 blank tab so Chromium stays alive."""
+        if not account_id:
+            return False
+        slot = self.slots.get(account_id)
+        if slot is None or slot.cdp_client is None or slot.hibernated:
+            return False
+        tab = self.get_tab_for_task(account_id, project_id, task_id)
+        if tab is None:
+            return False
+        key = tab.tab_key or self.tab_key_for(project_id, task_id)
+        slot.tabs.pop(key, None)
+        with contextlib.suppress(Exception):
+            targets = await slot.cdp_client.list_targets()
+            pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page"]
+            if len(pages) <= 1:
+                await slot.cdp_client.create_tab(chat_url)
+            await slot.cdp_client.close_tab(tab.target_id)
+        return True
 
     async def ensure_project_tab(
         self,
         account_id: str,
         project_id: str,
         *,
+        task_id: str | None = None,
+        force_fresh: bool = False,
         chat_url: str = "https://gemini.google.com/app",
     ) -> TabSession:
-        """Reuse (account_id, project_id) persistent tab or rotate bloated tab."""
-        slot = await self.ensure_started(account_id)
+        """Ensure an isolated clean tab for (account_id, tab_key), never attaching dirty history tabs."""
+        slot = await self.ensure_started(account_id, visible=self._background_visible)
         assert slot.cdp_client is not None
-        existing = slot.tabs.get(project_id)
+        key = self.tab_key_for(project_id, task_id)
+        if len(slot.tabs) >= self.max_concurrent_tabs_per_account and key not in slot.tabs:
+            raise RuntimeError(
+                f"Account {account_id!r} reached max_concurrent_tabs_per_account="
+                f"{self.max_concurrent_tabs_per_account}"
+            )
+
+        existing = slot.tabs.get(key)
         if existing is not None:
             alive = False
             try:
@@ -366,33 +524,50 @@ class MultiAccountWorkerPool:
             except Exception:  # noqa: BLE001 - failed target listing -> rebuild tab cleanly
                 alive = False
             if alive:
+                already_used_by_prev_task = (
+                    force_fresh
+                    and (
+                        existing.tab_turns > 0
+                        or existing.tool_calls > 0
+                        or (task_id is not None and existing.task_id not in (None, task_id))
+                    )
+                )
                 should_rotate = (
-                    existing.tool_calls >= self.max_tab_tool_calls
+                    already_used_by_prev_task
+                    or existing.tool_calls >= self.max_tab_tool_calls
                     or existing.completed_tasks >= self.max_tab_tasks
                 )
-                if should_rotate and not self._has_other_running_for_project(account_id, project_id):
-                    # Open replacement first so Chrome never drops its last open tab.
+                can_rotate = (
+                    already_used_by_prev_task
+                    or not self._has_other_running_for_project(
+                        account_id, project_id, exclude_task_id=task_id
+                    )
+                )
+                if should_rotate and can_rotate:
                     new_tid = await slot.cdp_client.create_tab(chat_url)
                     with contextlib.suppress(Exception):
                         await slot.cdp_client.close_tab(existing.target_id)
-                    slot.tabs.pop(project_id, None)
-                    sessions = getattr(slot.cdp_client, "_target_sessions", None)
-                    if isinstance(sessions, dict):
-                        sessions.pop(existing.target_id, None)
-                    if getattr(slot.cdp_client, "_default_session_id", None) == existing.session_id:
-                        slot.cdp_client._default_session_id = None
+                    slot.tabs.pop(key, None)
                     return await self._attach_project_tab(
-                        slot, new_tid, account_id, project_id, chat_url
+                        slot,
+                        new_tid,
+                        account_id,
+                        project_id,
+                        chat_url,
+                        tab_key=key,
+                        task_id=task_id,
                     )
+                if task_id and existing.task_id is None:
+                    existing.task_id = task_id
                 existing.last_used_at = time.monotonic()
                 slot.last_active_at = existing.last_used_at
                 return existing
-            # Tab was manually closed (or session invalidated): drop stale cache and reopen.
-            slot.tabs.pop(project_id, None)
+            slot.tabs.pop(key, None)
             sessions = getattr(slot.cdp_client, "_target_sessions", None)
             if isinstance(sessions, dict):
                 sessions.pop(existing.target_id, None)
 
+        used_target_ids = {t.target_id for t in slot.tabs.values()}
         target_id = ""
         if not slot.tabs:
             targets = await slot.cdp_client.list_targets()
@@ -400,17 +575,39 @@ class MultiAccountWorkerPool:
                 (
                     t
                     for t in targets
-                    if t.get("type") == "page"
+                    if isinstance(t, dict)
+                    and t.get("type") == "page"
                     and t.get("targetId")
-                    and "gemini.google.com" in str(t.get("url") or "").lower()
+                    and str(t.get("targetId")) not in used_target_ids
+                    and is_clean_blank_gemini_url(str(t.get("url") or ""))
                 ),
                 None,
             )
             if initial_page is not None:
-                target_id = str(initial_page["targetId"])
+                cand_tid = str(initial_page["targetId"])
+                cand_sid = await slot.cdp_client.attach_to_target(cand_tid)
+                is_blank = True
+                with contextlib.suppress(Exception):
+                    is_blank = await slot.cdp_client.is_blank_conversation_page(session_id=cand_sid)
+                if is_blank:
+                    target_id = cand_tid
+                else:
+                    sessions = getattr(slot.cdp_client, "_target_sessions", None)
+                    if isinstance(sessions, dict):
+                        sessions.pop(cand_tid, None)
+                    if getattr(slot.cdp_client, "_default_session_id", None) == cand_sid:
+                        slot.cdp_client._default_session_id = None
         if not target_id:
             target_id = await slot.cdp_client.create_tab(chat_url)
-        return await self._attach_project_tab(slot, target_id, account_id, project_id, chat_url)
+        return await self._attach_project_tab(
+            slot,
+            target_id,
+            account_id,
+            project_id,
+            chat_url,
+            tab_key=key,
+            task_id=task_id,
+        )
 
     def plan_parallel_fanout(
         self,
@@ -443,49 +640,137 @@ class MultiAccountWorkerPool:
         return assignments
 
     async def dispatch_task(self, account_id: str, capsule: TaskCapsule) -> dict[str, Any]:
-        """Select model/tier (Auto or Custom), ensure tab, and inject short Task Capsule trigger."""
-        slot = await self.ensure_started(account_id)
+        """Prepare Temporary Chat / execution mode, silent model (if Custom), and inject @Mention trigger."""
+        slot = await self.ensure_started(account_id, visible=self._background_visible)
         assert slot.cdp_client is not None
-        tab = await self.ensure_project_tab(account_id, capsule.project_id)
-        sid = tab.session_id
-        await slot.cdp_client.wait_for_page_ready(session_id=sid)
-        if await slot.cdp_client.check_needs_human_auth(session_id=sid):
-            slot.needs_human = True
-            capsule.status = "needs_human"
-            return {"status": "needs_human", "account_id": account_id}
-
-        slot.needs_human = False
-        caps = await slot.cdp_client.discover_account_models(session_id=sid)
-        slot.capabilities = caps
-        if caps.account_email and not slot.config.email:
-            slot.config.email = caps.account_email
-        if caps.models:
-            selection = classify_and_select_model(
-                caps,
-                mode=slot.config.model_mode,
-                task_weight=capsule.task_weight,
-                custom_model_label=slot.config.custom_model_label,
-                custom_thinking_tier=slot.config.custom_thinking_tier,
+        async with slot.ui_lock:
+            tab = await self.ensure_project_tab(
+                account_id,
+                capsule.project_id,
+                task_id=capsule.task_id,
+                force_fresh=True,
             )
-            await slot.cdp_client.select_model_and_tier(selection, session_id=sid)
-            capsule.selected_model = selection.model_label
-            capsule.selected_thinking_tier = selection.thinking_tier
+            sid = tab.session_id
+            await slot.cdp_client.activate_target(tab.target_id)
+            await slot.cdp_client.wait_for_page_ready(session_id=sid)
+            if await slot.cdp_client.check_needs_human_auth(session_id=sid):
+                slot.needs_human = True
+                capsule.status = "needs_human"
+                return {"status": "needs_human", "account_id": account_id}
 
-        trigger = await slot.cdp_client.inject_task_trigger(
-            capsule,
-            app_name=self.app_names[0],
-            session_id=sid,
-        )
-        slot.last_active_at = time.monotonic()
-        return {
-            "status": "dispatched",
-            "account_id": account_id,
-            "target_id": tab.target_id,
-            "session_id": sid,
-            "trigger": trigger,
-            "model": capsule.selected_model,
-            "thinking_tier": capsule.selected_thinking_tier,
-        }
+            slot.needs_human = False
+            if not slot.config.email:
+                with contextlib.suppress(Exception):
+                    detected = await slot.cdp_client.detect_signed_in_email(session_id=sid)
+                    if detected:
+                        slot.config.email = detected
+
+            mode_info = await slot.cdp_client.prepare_session_mode(
+                execution_mode=capsule.execution_mode,
+                temporary_chat=(capsule.execution_mode == "chat"),
+                session_id=sid,
+            )
+
+            # Auto mode: ZERO menu opening (uses sticky Gemini Web default).
+            # Custom mode: silently apply normalized custom model match.
+            if slot.config.model_mode == "custom" and slot.config.custom_model_label:
+                applied = await slot.cdp_client.apply_custom_model(
+                    slot.config.custom_model_label,
+                    session_id=sid,
+                )
+                if applied.get("account_email") and not slot.config.email:
+                    slot.config.email = str(applied["account_email"])
+                if applied.get("matched_label"):
+                    capsule.selected_model = str(applied["matched_label"])
+                else:
+                    capsule.selected_model = slot.config.custom_model_label
+            else:
+                capsule.selected_model = None
+
+            trigger = await slot.cdp_client.inject_task_trigger(
+                capsule,
+                app_name=self.app_names[0],
+                session_id=sid,
+            )
+            tab.task_id = capsule.task_id
+            tab.tab_turns = 1
+            tab.turn_tool_calls = 0
+            tab.last_used_at = time.monotonic()
+            slot.last_active_at = tab.last_used_at
+            return {
+                "status": "dispatched",
+                "account_id": account_id,
+                "target_id": tab.target_id,
+                "session_id": sid,
+                "trigger": trigger,
+                "model": capsule.selected_model,
+                "execution_mode": capsule.execution_mode,
+                "temporary_chat": mode_info.get("temporary_chat"),
+            }
+
+    async def handoff_task_to_fresh_tab(
+        self,
+        account_id: str,
+        capsule: TaskCapsule,
+        *,
+        chat_url: str = "https://gemini.google.com/app",
+    ) -> dict[str, Any]:
+        """Close the 2-turn saturated tab and open a brand-new 0-history Temporary Chat tab."""
+        slot = await self.ensure_started(account_id, visible=self._background_visible)
+        assert slot.cdp_client is not None
+        async with slot.ui_lock:
+            old_tab = self.get_tab_for_task(account_id, capsule.project_id, capsule.task_id)
+            key = (
+                old_tab.tab_key
+                if (old_tab is not None and old_tab.tab_key)
+                else self.tab_key_for(capsule.project_id, capsule.task_id)
+            )
+            # Open replacement tab BEFORE closing old tab so Chrome never drops its last tab.
+            new_tid = await slot.cdp_client.create_tab(chat_url)
+            if old_tab is not None:
+                slot.tabs.pop(key, None)
+                with contextlib.suppress(Exception):
+                    await slot.cdp_client.close_tab(old_tab.target_id)
+            new_tab = await self._attach_project_tab(
+                slot,
+                new_tid,
+                account_id,
+                capsule.project_id,
+                chat_url,
+                tab_key=key,
+                task_id=capsule.task_id,
+            )
+            sid = new_tab.session_id
+            await slot.cdp_client.activate_target(new_tid)
+            await slot.cdp_client.wait_for_page_ready(session_id=sid)
+            await slot.cdp_client.prepare_session_mode(
+                execution_mode=capsule.execution_mode,
+                temporary_chat=(capsule.execution_mode == "chat"),
+                session_id=sid,
+            )
+            if slot.config.model_mode == "custom" and slot.config.custom_model_label:
+                with contextlib.suppress(Exception):
+                    await slot.cdp_client.apply_custom_model(
+                        slot.config.custom_model_label,
+                        session_id=sid,
+                    )
+            trigger = await slot.cdp_client.inject_handoff_trigger(
+                capsule,
+                app_name=self.app_names[0],
+                session_id=sid,
+            )
+            new_tab.task_id = capsule.task_id
+            new_tab.tab_turns = 1
+            new_tab.turn_tool_calls = 0
+            new_tab.tool_calls = 0
+            new_tab.last_used_at = time.monotonic()
+            slot.last_active_at = new_tab.last_used_at
+            return {
+                "target_id": new_tid,
+                "closed_target_id": old_tab.target_id if old_tab is not None else None,
+                "session_id": sid,
+                "trigger": trigger,
+            }
 
     async def hibernate_slot(self, account_id: str) -> None:
         slot = self.slots[account_id]
@@ -497,6 +782,7 @@ class MultiAccountWorkerPool:
             slot.isolated_proc = None
         slot.tabs.clear()
         slot.hibernated = True
+        slot.visible = False
 
     async def hibernate_idle(
         self,
@@ -517,23 +803,33 @@ class MultiAccountWorkerPool:
 
 
 class RalphLoopSupervisor:
-    """Autonomous multi-turn mission supervisor with checkpointing and stuck-tab recovery."""
+    """Autonomous multi-turn mission supervisor with 2-phase handshake & 2-turn Fresh-Tab Handoff."""
 
     def __init__(
         self,
         task_store: TaskRuntimeStore,
         *,
-        stuck_timeout_s: float = 180.0,
+        worker_pool: MultiAccountWorkerPool | None = None,
+        stuck_timeout_s: float | None = None,
+        handshake_timeout_s: float = 65.0,
         min_continue_cooldown_s: float = 60.0,
         dispatch_grace_s: float = 60.0,
+        app_name: str = "GemBridge",
     ) -> None:
         self.task_store = task_store
-        self.stuck_timeout_s = max(1.0, float(stuck_timeout_s))
+        self.worker_pool = worker_pool
+        self.stuck_timeout_s = (
+            max(1.0, float(stuck_timeout_s)) if stuck_timeout_s is not None else None
+        )
+        self.handshake_timeout_s = max(0.0, float(handshake_timeout_s))
         self.min_continue_cooldown_s = max(0.0, float(min_continue_cooldown_s))
         self.dispatch_grace_s = max(0.0, float(dispatch_grace_s))
+        self.app_name = app_name
         self._generating_since: dict[str, float] = {}
         self._last_continue_at: dict[str, float] = {}
         self._dispatched_at: dict[str, float] = {}
+        self._handshake_retries: dict[str, int] = {}
+        self._tab_turns: dict[str, int] = {}
 
     def note_dispatched(self, mission_or_task_id: str, *, at: float | None = None) -> None:
         """Record the monotonic dispatch timestamp so grace period suppresses early nudges."""
@@ -548,11 +844,65 @@ class RalphLoopSupervisor:
         if rec is not None:
             key = rec.mission_id
         self._dispatched_at[key] = ts
+        self._handshake_retries.pop(key, None)
+        self._tab_turns[key] = 1
 
     def _clear_trackers(self, mission_id: str) -> None:
         self._generating_since.pop(mission_id, None)
         self._last_continue_at.pop(mission_id, None)
         self._dispatched_at.pop(mission_id, None)
+        self._handshake_retries.pop(mission_id, None)
+        self._tab_turns.pop(mission_id, None)
+
+    def _effective_stuck_timeout(
+        self, capsule: TaskCapsule | None, rec: MissionRecord
+    ) -> float:
+        if self.stuck_timeout_s is not None:
+            return self.stuck_timeout_s
+        return compute_stuck_timeout_s(capsule, rec)
+
+    async def _fallback_direct_handoff(
+        self,
+        cdp_client: CDPClient,
+        capsule: TaskCapsule,
+        *,
+        old_target_id: str | None = None,
+        old_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fallback fresh-tab handoff when supervisor is driven without a MultiAccountWorkerPool."""
+        create_fn = getattr(cdp_client, "create_tab", None)
+        close_fn = getattr(cdp_client, "close_tab", None)
+        new_tid = ""
+        new_sid = old_session_id
+        if callable(create_fn):
+            new_tid = str(await create_fn("https://gemini.google.com/app") or "")
+        if old_target_id and callable(close_fn):
+            with contextlib.suppress(Exception):
+                await close_fn(old_target_id)
+        attach_fn = getattr(cdp_client, "attach_to_target", None)
+        if new_tid and callable(attach_fn):
+            attached = await attach_fn(new_tid)
+            if attached:
+                new_sid = attached
+        prep_fn = getattr(cdp_client, "prepare_session_mode", None)
+        if callable(prep_fn):
+            with contextlib.suppress(Exception):
+                await prep_fn(
+                    execution_mode=capsule.execution_mode,
+                    temporary_chat=(capsule.execution_mode == "chat"),
+                    session_id=new_sid,
+                )
+        inject_fn = getattr(cdp_client, "inject_handoff_trigger", None)
+        if callable(inject_fn):
+            trig = await inject_fn(capsule, app_name=self.app_name, session_id=new_sid)
+        else:
+            trig = capsule.handoff_trigger(self.app_name)
+            sender = getattr(cdp_client, "send_prompt_text", None) or getattr(
+                cdp_client, "send_continue_prompt", None
+            )
+            if callable(sender):
+                await sender(trig, session_id=new_sid)
+        return {"target_id": new_tid, "session_id": new_sid, "trigger": trig}
 
     async def step_mission(
         self,
@@ -563,12 +913,14 @@ class RalphLoopSupervisor:
         session_id: str | None = None,
         last_tool_call_at: float | None = None,
         dispatched_at: float | None = None,
+        account_id: str | None = None,
+        tab: TabSession | None = None,
     ) -> MissionRecord:
         """Advance one supervision tick for a durable autonomous mission."""
         rec = self.task_store.get_mission(mission_id)
         if rec is None:
             raise KeyError(f"Unknown mission_id: {mission_id}")
-        if rec.status in ("completed", "failed", "cancelled", "needs_human"):
+        if rec.status in ("completed", "failed", "cancelled", "needs_human", "paused"):
             self._clear_trackers(mission_id)
             return rec
 
@@ -579,15 +931,31 @@ class RalphLoopSupervisor:
             self.task_store._persist_mission(rec)
             return rec
 
+        capsule = self.task_store.get_task(rec.task_id)
+        eff_account = account_id or (capsule.account_id if capsule is not None else None)
+        if tab is None and self.worker_pool is not None and eff_account:
+            tab = self.worker_pool.get_tab_for_task(eff_account, rec.project_id, rec.task_id)
+        if session_id is None and tab is not None:
+            session_id = tab.session_id
+
         if await cdp_client.check_needs_human_auth(session_id=session_id):
             rec.status = "needs_human"
+            if capsule is not None:
+                capsule.status = "needs_human"
+                self.task_store._persist_task(capsule)
             rec.checkpoints.append({"turn": rec.turn, "action": "paused_needs_human"})
             self._clear_trackers(mission_id)
             self.task_store._persist_mission(rec)
+            self.task_store._notify_waiters()
             return rec
 
         if rec.turn >= rec.max_turns:
-            rec.status = "failed"
+            self.task_store.complete_task(
+                rec.task_id,
+                status="failed",
+                summary=f"Mission exceeded max_turns={rec.max_turns}.",
+            )
+            rec = self.task_store.get_mission(mission_id) or rec
             rec.checkpoints.append({"turn": rec.turn, "action": "max_turns_exceeded"})
             self._clear_trackers(mission_id)
             self.task_store._persist_mission(rec)
@@ -598,33 +966,144 @@ class RalphLoopSupervisor:
             now = time.monotonic()
             started = self._generating_since.setdefault(mission_id, now)
             elapsed = generating_elapsed_s if generating_elapsed_s is not None else (now - started)
-            if elapsed >= self.stuck_timeout_s:
+            if elapsed >= self._effective_stuck_timeout(capsule, rec):
                 await cdp_client.reload_page(session_id=session_id)
                 self._generating_since.pop(mission_id, None)
-                rec.status = "running"
+                if rec.status == "queued":
+                    rec.status = "running"
                 rec.checkpoints.append({"turn": rec.turn, "action": "reloaded_stuck_tab"})
                 self.task_store._persist_mission(rec)
             return rec
 
         self._generating_since.pop(mission_id, None)
         now = time.monotonic()
-        disp_ts = dispatched_at if dispatched_at is not None else self._dispatched_at.get(mission_id)
-        if disp_ts is not None and (now - float(disp_ts)) < self.dispatch_grace_s:
-            # Inside post-dispatch grace window: never nudge or burn a turn.
-            return rec
+        disp_ts = self._dispatched_at.get(mission_id)
+        if disp_ts is None and dispatched_at is not None:
+            disp_ts = dispatched_at
+            self._dispatched_at[mission_id] = float(dispatched_at)
 
-        if last_tool_call_at is not None:
-            tool_idle_s = now - float(last_tool_call_at)
-            active_window = max(self.min_continue_cooldown_s, self.dispatch_grace_s, 45.0)
-            if 0 <= tool_idle_s < active_window:
-                # Recent tool activity means the worker is actively executing.
+        # Phase 1: Two-phase dispatch/handoff handshake gate (unclaimed get_pending_task)
+        in_handshake = (
+            capsule is not None and capsule.status in ("dispatched", "handoff_pending")
+        ) or rec.status in ("dispatched", "handoff_pending")
+        if in_handshake:
+            if disp_ts is not None and (now - float(disp_ts)) < self.handshake_timeout_s:
+                return rec
+            attempts = self._handshake_retries.get(mission_id, 0)
+            if attempts == 0:
+                self._handshake_retries[mission_id] = 1
+                self._dispatched_at[mission_id] = now
+                if capsule is not None:
+                    slot = (
+                        self.worker_pool.slots.get(eff_account)
+                        if (self.worker_pool is not None and eff_account)
+                        else None
+                    )
+                    is_handoff = capsule.status == "handoff_pending"
+                    if slot is not None:
+                        async with slot.ui_lock:
+                            if tab is not None:
+                                await cdp_client.activate_target(tab.target_id)
+                            if is_handoff:
+                                await cdp_client.inject_handoff_trigger(
+                                    capsule, app_name=self.app_name, session_id=session_id
+                                )
+                            else:
+                                await cdp_client.inject_task_trigger(
+                                    capsule, app_name=self.app_name, session_id=session_id
+                                )
+                    else:
+                        if is_handoff and hasattr(cdp_client, "inject_handoff_trigger"):
+                            await cdp_client.inject_handoff_trigger(
+                                capsule, app_name=self.app_name, session_id=session_id
+                            )
+                        elif hasattr(cdp_client, "inject_task_trigger"):
+                            await cdp_client.inject_task_trigger(
+                                capsule, app_name=self.app_name, session_id=session_id
+                            )
+                rec.checkpoints.append({"turn": rec.turn, "action": "handshake_retry_trigger"})
+                self.task_store._persist_mission(rec)
                 return rec
 
-        last_cont = self._last_continue_at.get(mission_id)
-        if last_cont is not None and (now - last_cont) < self.min_continue_cooldown_s:
+            # Second unclaimed timeout -> fail fast, close faulty tab, and wake wait_for_tasks!
+            self.task_store.complete_task(
+                rec.task_id,
+                status="failed",
+                summary=(
+                    "Gemini Web session failed to invoke GemBridge MCP connector "
+                    "(get_pending_task unclaimed)."
+                ),
+            )
+            if self.worker_pool is not None and eff_account:
+                await self.worker_pool.close_task_tab(eff_account, rec.project_id, rec.task_id)
+            elif tab is not None and hasattr(cdp_client, "close_tab"):
+                with contextlib.suppress(Exception):
+                    await cdp_client.close_tab(tab.target_id)
+            rec = self.task_store.get_mission(mission_id) or rec
+            rec.checkpoints.append({"turn": rec.turn, "action": "handshake_unclaimed_failed"})
+            self._clear_trackers(mission_id)
+            self.task_store._persist_mission(rec)
             return rec
 
+        # Phase 2: Claimed running mission supervision
+        handoff_requested = bool(
+            capsule is not None and capsule.metadata.get("handoff_requested") == "1"
+        )
+        if not handoff_requested:
+            if disp_ts is not None and (now - float(disp_ts)) < self.dispatch_grace_s:
+                return rec
+            if last_tool_call_at is not None:
+                tool_idle_s = now - float(last_tool_call_at)
+                active_window = max(self.min_continue_cooldown_s, self.dispatch_grace_s, 45.0)
+                if 0 <= tool_idle_s < active_window:
+                    return rec
+            last_cont = self._last_continue_at.get(mission_id)
+            if last_cont is not None and (now - last_cont) < self.min_continue_cooldown_s:
+                return rec
+
+        current_tab_turns = (
+            tab.tab_turns
+            if (tab is not None and tab.tab_turns > 0)
+            else self._tab_turns.get(mission_id, 1)
+        )
         rec.turn += 1
+
+        # 2-Turn Fresh-Tab Baton Handoff: never send >1 continuation inside the same tab!
+        if current_tab_turns >= 2 or handoff_requested:
+            if capsule is not None:
+                capsule.metadata.pop("handoff_requested", None)
+            solidify = getattr(self.task_store, "solidify_handoff_baton", None)
+            if callable(solidify):
+                solidify(rec.task_id)
+            cap_now = self.task_store.get_task(rec.task_id) or capsule
+            handoff_info: dict[str, Any] = {}
+            if cap_now is not None:
+                if self.worker_pool is not None and eff_account:
+                    handoff_info = await self.worker_pool.handoff_task_to_fresh_tab(
+                        eff_account, cap_now
+                    )
+                else:
+                    handoff_info = await self._fallback_direct_handoff(
+                        cdp_client,
+                        cap_now,
+                        old_target_id=tab.target_id if tab is not None else None,
+                        old_session_id=session_id,
+                    )
+            self._tab_turns[mission_id] = 1
+            self._handshake_retries[mission_id] = 0
+            ts_after = time.monotonic()
+            self._dispatched_at[mission_id] = ts_after
+            self._last_continue_at[mission_id] = ts_after
+            rec = self.task_store.get_mission(mission_id) or rec
+            rec.status = "handoff_pending" if cap_now is not None else "running"
+            cp_entry: dict[str, Any] = {"turn": rec.turn, "action": "fresh_tab_handoff"}
+            if handoff_info.get("target_id"):
+                cp_entry["target_id"] = handoff_info["target_id"]
+            rec.checkpoints.append(cp_entry)
+            self.task_store._persist_mission(rec)
+            return rec
+
+        # Turn 1 -> Turn 2 inside the same tab (light single-tab continuation)
         rec.status = "running"
         ledger = self.task_store.get_existing_ledger(rec.task_id)
         changed_names = (
@@ -639,8 +1118,23 @@ class RalphLoopSupervisor:
         sender = getattr(cdp_client, "send_continue_prompt", None) or getattr(
             cdp_client, "send_prompt_text", None
         )
+        slot = (
+            self.worker_pool.slots.get(eff_account)
+            if (self.worker_pool is not None and eff_account)
+            else None
+        )
         if sender is not None:
-            await sender(prompt, session_id=session_id)
+            if slot is not None:
+                async with slot.ui_lock:
+                    if tab is not None:
+                        await cdp_client.activate_target(tab.target_id)
+                    await sender(prompt, session_id=session_id)
+            else:
+                await sender(prompt, session_id=session_id)
+        if tab is not None:
+            tab.tab_turns = 2
+            tab.turn_tool_calls = 0
+        self._tab_turns[mission_id] = 2
         self._last_continue_at[mission_id] = time.monotonic()
         rec.checkpoints.append({"turn": rec.turn, "action": "auto_continue_sent"})
         self.task_store._persist_mission(rec)

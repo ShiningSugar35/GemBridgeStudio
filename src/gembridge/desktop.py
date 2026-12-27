@@ -13,7 +13,12 @@ from typing import Any
 import httpx
 
 from gembridge import runtime
-from gembridge.cli import _bootstrap_runtime, _default_state_dir, _effective_endpoint
+from gembridge.cli import (
+    _bootstrap_runtime,
+    _default_state_dir,
+    _effective_endpoint,
+    make_tray_visibility_callbacks,
+)
 from gembridge.ui import GemBridgeTray, TrayActions, build_full_app
 
 APP_TITLE = "GemBridge Studio"
@@ -81,12 +86,12 @@ class DesktopJSBridge:
     def open_external(self, url: str) -> bool:
         """Open an https:// URL in the user's system default browser."""
         import webbrowser
+
         target = str(url or "").strip()
         if not target.startswith("https://"):
             return False
         return bool(webbrowser.open(target))
 
-    # --- Frameless native title-bar controls (Windows) -----------------------
     def _hwnd(self) -> int:
         if sys.platform != "win32":
             return 0
@@ -128,8 +133,6 @@ class DesktopJSBridge:
             user32.GetCursorPos(ctypes.byref(pt))
             lparam = ((int(pt.y) & 0xFFFF) << 16) | (int(pt.x) & 0xFFFF)
             user32.ReleaseCapture()
-            # PostMessage (async) with real screen cursor lParam; SendMessage from the JS
-            # bridge worker thread blocks inside DefWindowProc's modal loop and never moves.
             user32.PostMessageW(hwnd, 0x00A1, 2, lparam)  # WM_NCLBUTTONDOWN / HTCAPTION
 
     def window_begin_resize(self, edge: str, sx: int, sy: int, dpr: float = 1.0) -> None:
@@ -243,7 +246,6 @@ def main(argv: list[str] | None = None) -> int:
     if existing is not None:
         if _try_show_existing(existing):
             return 0
-        # Headless server is already running: wrap it in our native desktop window.
         return _run_webview_only(existing.url)
 
     if runtime.port_in_use(host, port):
@@ -281,7 +283,6 @@ def main(argv: list[str] | None = None) -> int:
             return
 
         def _restore() -> None:
-            # Run off the uvicorn HTTP thread so WinForms calls never block the event loop.
             with contextlib.suppress(Exception):
                 w.show()
                 w.restore()
@@ -293,6 +294,12 @@ def main(argv: list[str] | None = None) -> int:
         if state["quitting"]:
             return
         state["quitting"] = True
+        with contextlib.suppress(Exception):
+            runtime.clear_instance(state_dir, pid=os.getpid())
+        mark = getattr(app.state, "mark_shutting_down", None)
+        if callable(mark):
+            with contextlib.suppress(Exception):
+                mark()
         server.should_exit = True
         tray_obj = win_holder["tray"]
         if tray_obj is not None:
@@ -306,6 +313,10 @@ def main(argv: list[str] | None = None) -> int:
     def restart_all() -> None:
         if state["quitting"]:
             return
+        mark = getattr(app.state, "mark_shutting_down", None)
+        if callable(mark):
+            with contextlib.suppress(Exception):
+                mark()
         control.spawn_successor()
         shutdown_all()
 
@@ -317,6 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         host_arg=args.host,
         desktop=True,
         on_show=show_window,
+        on_shutdown=shutdown_all,
     )
     control.server = server
     app.state.control = control
@@ -333,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
         use_tray = bool(not args.no_tray and sys.platform == "win32")
         tray: GemBridgeTray | None = None
         if use_tray:
+            is_vis, toggle_vis = make_tray_visibility_callbacks(app, pool)
             tray = GemBridgeTray(
                 TrayActions(
                     console_url=console_url,
@@ -341,13 +354,17 @@ def main(argv: list[str] | None = None) -> int:
                         f"@{cfg.app_name} 先用 list_workspaces 确认连接，再帮我检查当前项目结构与待办事项。"
                     ),
                     open_console=show_window,
+                    toggle_visibility=toggle_vis,
+                    is_background_visible=is_vis,
                     graceful_quit=shutdown_all,
                     restart=restart_all,
                 )
             )
             win_holder["tray"] = tray
             if tray.is_supported():
-                threading.Thread(target=tray.run_blocking, daemon=True, name="gembridge-tray").start()
+                threading.Thread(
+                    target=tray.run_blocking, daemon=True, name="gembridge-tray"
+                ).start()
 
         window = webview.create_window(
             APP_TITLE,
@@ -367,21 +384,15 @@ def main(argv: list[str] | None = None) -> int:
             if state["quitting"] or not (use_tray and tray is not None and tray.is_supported()):
                 shutdown_all()
                 return True
-            # Hide cleanly to the system tray instead of killing background tasks.
             window.hide()
             return False
 
         window.events.closing += _on_closing
-        # When uvicorn exits via API restart/shutdown, destroy the native window too.
+
         def _watch_server() -> None:
             srv_thread.join()
             if not state["quitting"]:
-                state["quitting"] = True
-                if win_holder["tray"] is not None:
-                    with contextlib.suppress(Exception):
-                        win_holder["tray"].stop()
-                with contextlib.suppress(Exception):
-                    window.destroy()
+                shutdown_all()
 
         threading.Thread(target=_watch_server, daemon=True, name="gembridge-watch").start()
         webview.start(icon=str(ICON_PATH) if ICON_PATH.is_file() else None)

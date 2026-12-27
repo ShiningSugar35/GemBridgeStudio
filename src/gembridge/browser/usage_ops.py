@@ -1,4 +1,4 @@
-"""Usage-aware account selection, refresh orchestration, and availability checks."""
+"""Usage-aware account selection, refresh orchestration, and concurrency capacity checks."""
 
 from __future__ import annotations
 
@@ -70,9 +70,11 @@ def plan_balanced_fanout(
     tasks: list[TaskCapsule],
     *,
     task_counts: dict[str, int] | None = None,
+    active_projects_by_account: dict[str, set[str]] | None = None,
+    enforce_capacity: bool = False,
     use_git_worktrees: bool = True,
 ) -> list[FanoutAssignment]:
-    """Assign tasks by lowest (active tasks + usage ratio); approximate is enough."""
+    """Assign tasks by lowest (active tasks + usage ratio) while honoring concurrency limits."""
     eligible = [s for s in pool.slots.values() if slot_is_usable(s)]
     if not eligible:
         raise RuntimeError("No usable Gemini account available for dispatch.")
@@ -80,10 +82,28 @@ def plan_balanced_fanout(
         s.config.account_id: int((task_counts or {}).get(s.config.account_id, 0))
         for s in eligible
     }
+    proj_busy: dict[str, set[str]] = {
+        s.config.account_id: set((active_projects_by_account or {}).get(s.config.account_id, set()))
+        for s in eligible
+    }
+    max_tabs = pool.max_concurrent_tabs_per_account
+    unlocked = pool.unlock_single_project_session_limit
+
     assignments: list[FanoutAssignment] = []
     for capsule in tasks:
+        candidates = eligible
+        if enforce_capacity:
+            candidates = [
+                s
+                for s in eligible
+                if counts[s.config.account_id] < max_tabs
+                and (unlocked or project_id not in proj_busy[s.config.account_id])
+            ]
+            if not candidates:
+                # Leave remaining pending tasks queued until an active slot completes.
+                continue
         slot = min(
-            eligible,
+            candidates,
             key=lambda s: (
                 counts[s.config.account_id] + usage_ratio(s),
                 counts[s.config.account_id],
@@ -92,12 +112,14 @@ def plan_balanced_fanout(
         )
         aid = slot.config.account_id
         counts[aid] += 1
+        proj_busy[aid].add(project_id)
         branch = (
             f"gembridge/{project_id}/{capsule.task_id}"
             if use_git_worktrees and len(tasks) > 1
             else None
         )
-        capsule.account_id = aid
+        if not enforce_capacity:
+            capsule.account_id = aid
         assignments.append(
             FanoutAssignment(
                 task_id=capsule.task_id,
@@ -138,17 +160,20 @@ async def refresh_usage(
             await pool.ensure_started(account_id, visible=False)
             started_tmp = True
         assert slot.cdp_client is not None
-        page_sid = await slot.cdp_client.ensure_page_session()
-        await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
-        detected_email = await slot.cdp_client.detect_signed_in_email(session_id=page_sid)
-        if detected_email:
-            slot.config.email = detected_email
-            slot.needs_human = False
-        elif await slot.cdp_client.check_needs_human_auth(session_id=page_sid):
-            slot.needs_human = True
-            slot.usage = UsageSnapshot(**_previous_fields(previous), ok=False, error="login required")
-            return slot.usage
-        raw = await slot.cdp_client.fetch_usage_limits(session_id=page_sid)
+        async with slot.ui_lock:
+            page_sid = await slot.cdp_client.ensure_page_session()
+            await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
+            detected_email = await slot.cdp_client.detect_signed_in_email(session_id=page_sid)
+            if detected_email:
+                slot.config.email = detected_email
+                slot.needs_human = False
+            elif await slot.cdp_client.check_needs_human_auth(session_id=page_sid):
+                slot.needs_human = True
+                slot.usage = UsageSnapshot(
+                    **_previous_fields(previous), ok=False, error="login required"
+                )
+                return slot.usage
+            raw = await slot.cdp_client.fetch_usage_limits(session_id=page_sid)
         if isinstance(raw, dict) and raw.get("ok") and raw.get("text"):
             snap = build_usage_snapshot(str(raw["text"]))
             if snap.ok:
