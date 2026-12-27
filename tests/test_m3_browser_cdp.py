@@ -369,3 +369,46 @@ async def test_multi_account_pool_tab_mux_hibernation_and_ralph_loop(tmp_path: P
     store.complete_task(mission.task_id, status="completed", summary="done")
     mission2 = store.get_mission(mission.mission_id)
     assert mission2 is not None and mission2.status == "completed"
+
+
+async def test_cdp_dom_selector_regressions_for_gemini_ui() -> None:
+    captured: list[str] = []
+
+    async def handler(method: str, params: dict[str, Any] | None) -> dict[str, Any]:
+        if method == "Runtime.evaluate":
+            captured.append(str((params or {}).get("expression") or ""))
+            return {"result": {"value": {"models": [{"label": "Carbon"}]}}}
+        return {}
+
+    cdp = CDPClient("ws://127.0.0.1:9320/devtools/browser", command_handler=handler)
+    await cdp.discover_account_models()
+    discover_js = captured[-1]
+    assert "bard-mode-option-" in discover_js
+    assert "uploader" in discover_js
+    assert "aria-expanded" in discover_js
+    assert "split(/\\r?\\n/)" in discover_js
+    assert "IGNORE_BADGE_RE" in discover_js
+
+    await cdp.select_model("Carbon")
+    select_js = captured[-1]
+    assert "bard-mode-option-" in select_js
+    assert "uploader" in select_js
+    assert "aria-expanded" in select_js
+
+    await cdp.is_generating()
+    gen_js = captured[-1]
+    assert "loading-content-spinner" in gen_js
+    assert "bard-sidenav" in gen_js
+    assert "side-navigation-v2" not in gen_js
+    assert "mat-progress-spinner" in gen_js
+
+    mention_js = CDPClient._composer_mention_and_send_js("GemBridge", " go", "@GemBridge go")
+    insert_js = CDPClient._composer_insert_and_send_js("hello")
+    for js in (mention_js, insert_js):
+        assert 'button[aria-label="发送"]' in js
+        assert "button[aria-label*=\"发送\"]" not in js
+        assert "更多选项" in js
+        assert "mat-mdc-menu-trigger" in js
+        assert "bard-sidenav" in js
+        assert "side-navigation-v2" not in js
+    assert "at-mentions-v2-item" in mention_js
