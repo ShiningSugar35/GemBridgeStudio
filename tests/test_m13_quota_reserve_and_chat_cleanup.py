@@ -238,3 +238,106 @@ async def test_model_discovery_prefers_model_name_over_description_line() -> Non
     cdp = CDPClient("ws://127.0.0.1:1/ws", command_handler=handler)
     await cdp.discover_account_models()
     assert "MODEL_NAME_RE" in captured[-1]
+
+
+async def test_split_5h_weekly_reserve_and_drain_vs_hard_stop(tmp_path: Path) -> None:
+    from gembridge.browser.pool import RalphLoopSupervisor
+    from gembridge.browser.usage_ops import slot_reserve_limits
+    from gembridge.gateway.scheduler import BackgroundMissionScheduler
+
+    now_ts = time.time()
+    pool = MultiAccountWorkerPool(storage_root=tmp_path / "browser")
+    # Only weekly reserve = 20% (5h reserve = 0%): high 5h usage (95%) still allowed if weekly low!
+    a_wk = pool.register_account(
+        AccountSlotConfig(
+            account_id="acct_wk",
+            current_reserve_percent=0,
+            weekly_reserve_percent=20,
+            quota_action="drain",
+        )
+    )
+    assert slot_reserve_limits(a_wk) == (0, 20)
+    a_wk.usage = build_usage_snapshot("Current usage\n95% used\nWeekly limit\n30% used", now=now_ts)
+    assert slot_is_usable(a_wk, now_ts=now_ts) is True
+    a_wk.usage = build_usage_snapshot("Current usage\n10% used\nWeekly limit\n80% used", now=now_ts)
+    assert slot_is_usable(a_wk, now_ts=now_ts) is False
+    assert "weekly limit 80%" in (slot_quota_block_reason(a_wk, now_ts=now_ts) or "")
+
+    # Only 5h reserve = 25% (weekly = 0%): high weekly usage (95%) allowed while 5h low!
+    a_5h = pool.register_account(
+        AccountSlotConfig(
+            account_id="acct_5h",
+            current_reserve_percent=25,
+            weekly_reserve_percent=0,
+            quota_action="hard_stop",
+        )
+    )
+    assert slot_reserve_limits(a_5h) == (25, 0)
+    a_5h.usage = build_usage_snapshot("Current usage\n50% used\nWeekly limit\n95% used", now=now_ts)
+    assert slot_is_usable(a_5h, now_ts=now_ts) is True
+    a_5h.usage = build_usage_snapshot("Current usage\n75% used\nWeekly limit\n10% used", now=now_ts)
+    assert slot_is_usable(a_5h, now_ts=now_ts) is False
+    assert "5h reserve 25%" in (slot_quota_block_reason(a_5h, now_ts=now_ts) or "")
+
+    # Drain mode on RalphLoopSupervisor: transfers to healthy alt when available, else pauses!
+    store = TaskRuntimeStore(state_dir=tmp_path / "state")
+    m1 = store.create_mission(instructions="drain transfer", backend_id="local")
+    store.mark_dispatched(m1.task_id, account_id="acct_wk", status="running")
+    sup = RalphLoopSupervisor(store, worker_pool=pool, dispatch_grace_s=0.0, min_continue_cooldown_s=0.0)
+
+    class _IdleCDP(CDPClient):
+        def __init__(self) -> None:
+            super().__init__("ws://127.0.0.1:1/ws")
+
+        async def check_needs_human_auth(self, *, session_id: str | None = None) -> bool:
+            return False
+
+        async def is_generating(self, *, session_id: str | None = None) -> bool:
+            return False
+
+    r_transfer = await sup.step_mission(
+        m1.mission_id,
+        _IdleCDP(),
+        account_id="acct_wk",
+        block_same_account_continuation=True,
+        has_alternative_account=True,
+        quota_block_reason="weekly limit 80% >= cap 80%",
+    )
+    cap1 = store.get_task(m1.task_id)
+    assert r_transfer.status == "queued"
+    assert cap1 is not None and cap1.status == "pending" and cap1.account_id is None
+    assert r_transfer.checkpoints[-1]["action"] == "quota_reserve_handoff_queued"
+
+    m2 = store.create_mission(instructions="drain pause", backend_id="local")
+    store.mark_dispatched(m2.task_id, account_id="acct_wk", status="running")
+    r_pause = await sup.step_mission(
+        m2.mission_id,
+        _IdleCDP(),
+        account_id="acct_wk",
+        block_same_account_continuation=True,
+        has_alternative_account=False,
+        quota_block_reason="weekly limit 80% >= cap 80%",
+    )
+    cap2 = store.get_task(m2.task_id)
+    assert r_pause.status == "paused"
+    assert cap2 is not None and cap2.status == "paused"
+    assert r_pause.checkpoints[-1]["action"] == "quota_reserve_drained"
+
+    # hard_stop mode in scheduler pauses running task immediately!
+    root = tmp_path / "ws"
+    root.mkdir()
+    be = LocalBackend([WorkspaceRoot(root_id="main", path=str(root), is_primary=True)])
+    hub = GemBridgeHub(
+        {"local": be},
+        default_backend_id="local",
+        auth=CapabilityAuth(hub_key="k"),
+        state_dir=tmp_path / "state_hs",
+    )
+    m3 = hub.task_store.create_mission(instructions="hard stop me", backend_id="local")
+    hub.task_store.mark_dispatched(m3.task_id, account_id="acct_5h", status="running")
+    sched = BackgroundMissionScheduler(hub, pool)
+    stopped = await sched._enforce_hard_stop_quotas()
+    assert stopped == [m3.task_id]
+    cap3 = hub.task_store.get_task(m3.task_id)
+    assert cap3 is not None and cap3.status == "paused"
+    assert "hard_stop" in cap3.metadata.get("pause_reason", "") or "hard_stop" in str(hub.task_store.get_mission(m3.mission_id))

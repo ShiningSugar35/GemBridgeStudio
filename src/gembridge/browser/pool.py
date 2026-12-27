@@ -1007,6 +1007,9 @@ class RalphLoopSupervisor:
         dispatched_at: float | None = None,
         account_id: str | None = None,
         tab: TabSession | None = None,
+        block_same_account_continuation: bool = False,
+        has_alternative_account: bool = False,
+        quota_block_reason: str | None = None,
     ) -> MissionRecord:
         """Advance one supervision tick for a durable autonomous mission."""
         rec = self.task_store.get_mission(mission_id)
@@ -1158,6 +1161,44 @@ class RalphLoopSupervisor:
             if (tab is not None and tab.tab_turns > 0)
             else self._tab_turns.get(mission_id, 1)
         )
+        # Drain mode: do NOT start another turn or fresh tab on a quota-protected account!
+        if block_same_account_continuation:
+            if capsule is not None:
+                capsule.metadata.pop("handoff_requested", None)
+            solidify = getattr(self.task_store, "solidify_handoff_baton", None)
+            if callable(solidify):
+                solidify(rec.task_id)
+            if self.worker_pool is not None and eff_account:
+                await self.worker_pool.close_task_tab(eff_account, rec.project_id, rec.task_id)
+            elif tab is not None and hasattr(cdp_client, "close_tab"):
+                with contextlib.suppress(Exception):
+                    await cdp_client.close_tab(tab.target_id)
+            note = quota_block_reason or "quota_reserve_reached"
+            cap_now = self.task_store.get_task(rec.task_id) or capsule
+            if has_alternative_account and cap_now is not None:
+                cap_now.account_id = None
+                cap_now.status = "pending"
+                cap_now.metadata["drain_from"] = str(eff_account or "")
+                cap_now.metadata["quota_reason"] = note[:160]
+                self.task_store._persist_task(cap_now)
+                rec.status = "queued"
+                rec.checkpoints.append(
+                    {"turn": rec.turn, "action": "quota_reserve_handoff_queued", "note": note[:120]}
+                )
+            else:
+                if cap_now is not None:
+                    cap_now.status = "paused"
+                    cap_now.metadata["quota_reason"] = note[:160]
+                    self.task_store._persist_task(cap_now)
+                rec.status = "paused"
+                rec.checkpoints.append(
+                    {"turn": rec.turn, "action": "quota_reserve_drained", "note": note[:120]}
+                )
+            self._clear_trackers(mission_id)
+            self.task_store._persist_mission(rec)
+            self.task_store._notify_waiters()
+            return rec
+
         rec.turn += 1
 
         # 2-Turn Fresh-Tab Baton Handoff: never send >1 continuation inside the same tab!

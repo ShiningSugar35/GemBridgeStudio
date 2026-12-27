@@ -11,6 +11,7 @@ BackendKind = Literal["local", "ssh", "wsl", "docker", "peer"]
 PermissionMode = Literal["full_auto", "workspace_only", "read_only"]
 ModelSelectionMode = Literal["auto", "custom"]
 ExecutionMode = Literal["chat", "task"]
+QuotaAction = Literal["drain", "hard_stop"]
 TunnelMode = Literal["cloudflare_quick", "cloudflare_named", "ngrok"]
 TaskStatus = Literal[
     "pending",
@@ -265,6 +266,9 @@ class AccountSlotConfig(BaseModel):
     enabled: bool = True
     needs_human: bool = False
     reserve_percent: int = Field(default=0, ge=0, le=99)
+    current_reserve_percent: int = Field(default=0, ge=0, le=99)
+    weekly_reserve_percent: int = Field(default=0, ge=0, le=99)
+    quota_action: QuotaAction = "drain"
     usage: dict[str, Any] | None = None
 
 

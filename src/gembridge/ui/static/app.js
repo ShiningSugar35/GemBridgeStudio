@@ -360,12 +360,14 @@ async function loadAccounts() {
     const echoModel = (a.custom_model_label || "").replace(/[^A-Za-z0-9]/g, "");
     const paused = !!a.paused;
     const usage = a.usage || {};
-    const reservePct = Number(a.reserve_percent || 0);
+    const curReservePct = Number(a.current_reserve_percent ?? a.reserve_percent ?? 0);
+    const wkReservePct = Number(a.weekly_reserve_percent ?? a.reserve_percent ?? 0);
+    const qAction = a.quota_action === "hard_stop" ? "hard_stop" : "drain";
     const quotaText = usage.ok
       ? `当前 ${usage.current_usage || "—"} ｜ 每周 ${usage.weekly_limit || "—"}`
       : (usage.error ? `用量未获取（${usage.error}）` : "用量未刷新");
     const quotaWarn = a.quota_blocked
-      ? `<div class="acct-quota-warn">已保护：${escapeHtml(a.quota_block_reason || "触发预留阈值")}</div>`
+      ? `<div class="acct-quota-warn">已保护（${qAction === "hard_stop" ? "硬停" : "优雅收尾"}）：${escapeHtml(a.quota_block_reason || "触发预留阈值")}</div>`
       : "";
     const cleanupCount = Number(a.pending_cleanup_chats || 0);
     return `
@@ -377,9 +379,17 @@ async function loadAccounts() {
         <div class="acct-projects">正在开发的项目：${Number(a.active_projects || 0)}个</div>
         <div class="acct-usage">${escapeHtml(quotaText)}</div>
         ${quotaWarn}
+        <div class="form-row acct-reserve-row">
+          <label class="muted" for="reserve-cur-${escapeHtml(a.account_id)}">5h预留%</label>
+          <input id="reserve-cur-${escapeHtml(a.account_id)}" type="number" min="0" max="99" class="short acct-reserve-num" data-acct-reserve-cur="${escapeHtml(a.account_id)}" value="${curReservePct}" title="0 表示不限制；抓不到用量时自动拦截" />
+          <label class="muted" for="reserve-wk-${escapeHtml(a.account_id)}">周预留%</label>
+          <input id="reserve-wk-${escapeHtml(a.account_id)}" type="number" min="0" max="99" class="short acct-reserve-num" data-acct-reserve-wk="${escapeHtml(a.account_id)}" value="${wkReservePct}" title="0 表示不限制；抓不到用量时自动拦截" />
+        </div>
         <div class="form-row">
-          <label class="muted" for="reserve-${escapeHtml(a.account_id)}">预留额度%</label>
-          <input id="reserve-${escapeHtml(a.account_id)}" type="number" min="0" max="99" class="short" data-acct-reserve="${escapeHtml(a.account_id)}" value="${reservePct}" title="0 表示不限制；例如填 20 表示至少保留 20% 余量，抓不到用量时自动暂停派发" />
+          <select data-acct-quota-action="${escapeHtml(a.account_id)}" title="触线后的处理策略">
+            <option value="drain" ${qAction !== "hard_stop" ? "selected" : ""}>优雅结束（停新+转接力）</option>
+            <option value="hard_stop" ${qAction === "hard_stop" ? "selected" : ""}>直接结束（暂停+关页）</option>
+          </select>
           <button type="button" class="btn secondary small" data-acct-reserve-save="${escapeHtml(a.account_id)}">保存预留</button>
         </div>
         <div class="form-row">
@@ -464,18 +474,31 @@ async function loadAccounts() {
   document.querySelectorAll("[data-acct-reserve-save]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.dataset.acctReserveSave;
-      const inp = document.querySelector(`[data-acct-reserve="${id}"]`);
-      const val = Math.max(0, Math.min(99, Math.round(Number(inp ? inp.value : 0) || 0)));
-      if (inp) inp.value = String(val);
+      const curInp = document.querySelector(`[data-acct-reserve-cur="${id}"]`);
+      const wkInp = document.querySelector(`[data-acct-reserve-wk="${id}"]`);
+      const actSel = document.querySelector(`[data-acct-quota-action="${id}"]`);
+      const clamp = (v) => Math.max(0, Math.min(99, Math.round(Number(v) || 0)));
+      const curVal = clamp(curInp ? curInp.value : 0);
+      const wkVal = clamp(wkInp ? wkInp.value : 0);
+      const qAction = actSel && actSel.value === "hard_stop" ? "hard_stop" : "drain";
+      if (curInp) curInp.value = String(curVal);
+      if (wkInp) wkInp.value = String(wkVal);
       btn.disabled = true;
       try {
         const res = await api(`/api/accounts/${encodeURIComponent(id)}/quota-reserve`, {
           method: "POST",
-          body: JSON.stringify({ reserve_percent: val }),
+          body: JSON.stringify({
+            current_reserve_percent: curVal,
+            weekly_reserve_percent: wkVal,
+            quota_action: qAction,
+          }),
         });
+        const actLabel = qAction === "hard_stop" ? "直接结束" : "优雅结束";
         toast(
-          val > 0
-            ? (res.quota_blocked ? `已设预留 ${val}%（当前已拦截派发）` : `已设预留 ${val}%（上限 ${100 - val}%）`)
+          curVal > 0 || wkVal > 0
+            ? (res.quota_blocked
+                ? `已保存（5h留${curVal}%/周留${wkVal}% · ${actLabel} · 当前已拦截）`
+                : `已保存（5h留${curVal}%/周留${wkVal}% · ${actLabel}）`)
             : "已取消预留额度限制"
         );
         await loadAccounts();
@@ -1062,10 +1085,12 @@ async function openAccountsModal() {
     const list = res.accounts || [];
     $("accounts-usage-body").innerHTML = list.map((a) => {
       const usage = a.usage || {};
-      const reservePct = Number(a.reserve_percent || 0);
+      const curR = Number(a.current_reserve_percent ?? a.reserve_percent ?? 0);
+      const wkR = Number(a.weekly_reserve_percent ?? a.reserve_percent ?? 0);
+      const actLabel = a.quota_action === "hard_stop" ? "硬停" : "优雅";
       const st = a.quota_blocked
-        ? `已拦截（${a.quota_block_reason || "触线"}）`
-        : (reservePct > 0 ? `预留 ${reservePct}%（上限 ${100 - reservePct}%）` : "不限制");
+        ? `已拦截/${actLabel}（${a.quota_block_reason || "触线"}）`
+        : (curR > 0 || wkR > 0 ? `5h留${curR}% / 周留${wkR}% · ${actLabel}` : "不限制");
       return `<tr>
         <td>${escapeHtml(a.email || accountDisplayName(a))}</td>
         <td>${escapeHtml(usage.current_usage || "—")}</td>

@@ -19,10 +19,26 @@ USAGE_REFRESH_INTERVAL_S = 300.0
 USAGE_STALE_MAX_S = 600.0
 
 
+def slot_reserve_limits(slot: WorkerSlotState) -> tuple[int, int]:
+    """Return effective (5h current_reserve_percent, weekly_reserve_percent) for slot."""
+    cur_raw = max(0, min(99, int(getattr(slot.config, "current_reserve_percent", 0) or 0)))
+    wk_raw = max(0, min(99, int(getattr(slot.config, "weekly_reserve_percent", 0) or 0)))
+    if cur_raw > 0 or wk_raw > 0:
+        return cur_raw, wk_raw
+    legacy = max(0, min(99, int(getattr(slot.config, "reserve_percent", 0) or 0)))
+    return (legacy, legacy) if legacy > 0 else (0, 0)
+
+
 def slot_reserve_percent(slot: WorkerSlotState) -> int:
-    """Return configured per-account quota reserve floor (0..99, 0 = disabled)."""
-    raw = getattr(slot.config, "reserve_percent", 0) or 0
-    return max(0, min(99, int(raw)))
+    """Return max active reserve floor across 5h and weekly limits (0 = disabled)."""
+    cur_r, wk_r = slot_reserve_limits(slot)
+    return max(cur_r, wk_r)
+
+
+def slot_quota_action(slot: WorkerSlotState) -> str:
+    """Return configured reserve-breach policy ('drain' default or 'hard_stop')."""
+    raw = str(getattr(slot.config, "quota_action", "drain") or "drain").strip().lower()
+    return "hard_stop" if raw == "hard_stop" else "drain"
 
 
 def slot_quota_block_reason(
@@ -31,36 +47,44 @@ def slot_quota_block_reason(
     now_ts: float | None = None,
     stale_max_s: float = USAGE_STALE_MAX_S,
 ) -> str | None:
-    """Return a non-empty reason string when quota exhaustion or reserve protection blocks dispatch."""
-    reserve = slot_reserve_percent(slot)
+    """Return a non-empty reason string when exhaustion or 5h/weekly reserve blocks dispatch."""
+    cur_res, wk_res = slot_reserve_limits(slot)
     usage = slot.usage
     if usage is not None:
         if is_usage_exhausted(usage.current_usage):
             return "current usage exhausted (100%)"
         if is_usage_exhausted(usage.weekly_limit):
             return "weekly limit exhausted (100%)"
-    if reserve <= 0:
+    if cur_res <= 0 and wk_res <= 0:
         return None
 
+    active_tag = f"5h {cur_res}%" if (cur_res > 0 and wk_res <= 0) else (
+        f"weekly {wk_res}%" if (wk_res > 0 and cur_res <= 0) else f"5h {cur_res}% / weekly {wk_res}%"
+    )
     # Fail-closed when reserve protection is enabled!
     if usage is None or not usage.ok or usage.fetched_at is None:
         detail = f": {usage.error}" if (usage is not None and usage.error) else ""
-        return f"reserve {reserve}% active, usage unavailable{detail}"
+        return f"reserve ({active_tag}) active, usage unavailable{detail}"
     current_ts = float(now_ts) if now_ts is not None else time.time()
     age_s = current_ts - float(usage.fetched_at)
     if age_s > max(60.0, float(stale_max_s)):
-        return f"reserve {reserve}% active, usage data stale ({int(age_s)}s old)"
+        return f"reserve ({active_tag}) active, usage data stale ({int(age_s)}s old)"
 
-    cur_pct = usage_used_percent(usage.current_usage)
-    wk_pct = usage_used_percent(usage.weekly_limit)
-    if cur_pct is None and wk_pct is None:
-        return f"reserve {reserve}% active, usage percent unreadable"
+    if cur_res > 0:
+        cur_pct = usage_used_percent(usage.current_usage)
+        if cur_pct is None:
+            return f"reserve (5h {cur_res}%) active, current usage percent unreadable"
+        cur_cap = 100.0 - float(cur_res)
+        if cur_pct >= cur_cap:
+            return f"current usage {cur_pct:.0f}% >= cap {cur_cap:.0f}% (5h reserve {cur_res}%)"
 
-    max_used = 100.0 - float(reserve)
-    if cur_pct is not None and cur_pct >= max_used:
-        return f"current usage {cur_pct:.0f}% >= cap {max_used:.0f}% (reserve {reserve}%)"
-    if wk_pct is not None and wk_pct >= max_used:
-        return f"weekly limit {wk_pct:.0f}% >= cap {max_used:.0f}% (reserve {reserve}%)"
+    if wk_res > 0:
+        wk_pct = usage_used_percent(usage.weekly_limit)
+        if wk_pct is None:
+            return f"reserve (weekly {wk_res}%) active, weekly limit percent unreadable"
+        wk_cap = 100.0 - float(wk_res)
+        if wk_pct >= wk_cap:
+            return f"weekly limit {wk_pct:.0f}% >= cap {wk_cap:.0f}% (weekly reserve {wk_res}%)"
     return None
 
 

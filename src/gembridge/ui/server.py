@@ -10,7 +10,7 @@ import shutil
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -41,8 +41,9 @@ from gembridge.browser.usage_ops import (
     refresh_all_usage,
     refresh_usage,
     slot_is_connected,
+    slot_quota_action,
     slot_quota_block_reason,
-    slot_reserve_percent,
+    slot_reserve_limits,
     usable_account_count,
 )
 from gembridge.core.models import (
@@ -90,7 +91,10 @@ class TaskCleanupToggleRequest(BaseModel):
 
 
 class AccountQuotaReserveRequest(BaseModel):
-    reserve_percent: int = Field(ge=0, le=99)
+    reserve_percent: int | None = Field(default=None, ge=0, le=99)
+    current_reserve_percent: int | None = Field(default=None, ge=0, le=99)
+    weekly_reserve_percent: int | None = Field(default=None, ge=0, le=99)
+    quota_action: Literal["drain", "hard_stop"] | None = None
 
 
 class AccountCreateRequest(BaseModel):
@@ -648,7 +652,9 @@ def attach_ui(
             wkey = hub.auth.ensure_worker_key(s.config.account_id)
             caps = s.capabilities
             email = s.config.email or (caps.account_email if caps else None)
-            reserve = slot_reserve_percent(s)
+            cur_res, wk_res = slot_reserve_limits(s)
+            reserve = max(cur_res, wk_res)
+            q_action = slot_quota_action(s)
             block_reason = slot_quota_block_reason(s)
             pending_cleanup = len(hub.task_store.list_recorded_chats(s.config.account_id))
             out.append(
@@ -660,6 +666,11 @@ def attach_ui(
                     "usage": s.usage.to_dict() if s.usage is not None else None,
                     "reserve_percent": reserve,
                     "max_used_percent": 100 - reserve,
+                    "current_reserve_percent": cur_res,
+                    "weekly_reserve_percent": wk_res,
+                    "current_max_used_percent": 100 - cur_res,
+                    "weekly_max_used_percent": 100 - wk_res,
+                    "quota_action": q_action,
                     "quota_blocked": bool(block_reason),
                     "quota_block_reason": block_reason,
                     "pending_cleanup_chats": pending_cleanup,
@@ -1322,9 +1333,23 @@ def attach_ui(
         slot = pool.slots.get(account_id)
         if slot is None:
             raise HTTPException(status_code=404, detail=f"Account not found: {account_id}")
-        slot.config.reserve_percent = int(body.reserve_percent)
+        if body.current_reserve_percent is not None or body.weekly_reserve_percent is not None:
+            if body.current_reserve_percent is not None:
+                slot.config.current_reserve_percent = int(body.current_reserve_percent)
+            if body.weekly_reserve_percent is not None:
+                slot.config.weekly_reserve_percent = int(body.weekly_reserve_percent)
+            slot.config.reserve_percent = 0
+        elif body.reserve_percent is not None:
+            val = int(body.reserve_percent)
+            slot.config.reserve_percent = val
+            slot.config.current_reserve_percent = val
+            slot.config.weekly_reserve_percent = val
+        if body.quota_action is not None:
+            slot.config.quota_action = body.quota_action
         _sync_account_cfg(slot.config)
-        if slot.config.reserve_percent > 0 and not slot.paused:
+        cur_res, wk_res = slot_reserve_limits(slot)
+        q_action = slot_quota_action(slot)
+        if (cur_res > 0 or wk_res > 0) and not slot.paused:
             with contextlib.suppress(Exception):
                 await refresh_usage(pool, account_id, wake_if_hibernated=True)
             _persist_account_states()
@@ -1333,7 +1358,9 @@ def attach_ui(
             "account/quota_reserve",
             {
                 "account_id": account_id,
-                "reserve_percent": slot.config.reserve_percent,
+                "current_reserve_percent": cur_res,
+                "weekly_reserve_percent": wk_res,
+                "quota_action": q_action,
                 "quota_blocked": bool(reason),
                 "reason": reason,
             },
@@ -1343,8 +1370,13 @@ def attach_ui(
             sched.notify()
         return {
             "account_id": account_id,
-            "reserve_percent": slot.config.reserve_percent,
-            "max_used_percent": 100 - slot.config.reserve_percent,
+            "reserve_percent": max(cur_res, wk_res),
+            "max_used_percent": 100 - max(cur_res, wk_res),
+            "current_reserve_percent": cur_res,
+            "weekly_reserve_percent": wk_res,
+            "current_max_used_percent": 100 - cur_res,
+            "weekly_max_used_percent": 100 - wk_res,
+            "quota_action": q_action,
             "quota_blocked": bool(reason),
             "quota_block_reason": reason,
             "usage": slot.usage.to_dict() if slot.usage is not None else None,
