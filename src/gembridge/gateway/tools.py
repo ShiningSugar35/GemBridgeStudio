@@ -118,12 +118,107 @@ class TaskRuntimeStore:
         self._snapshot_groups: dict[str, list[str]] = {}
         self._last_tool_call_at: dict[str, float] = {}
         self._session_task_map: OrderedDict[str, str] = OrderedDict()
+        self._chat_history_path = (state_dir / "task_chat_history.json") if state_dir is not None else None
+        self._task_chats: list[dict[str, Any]] = []
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._waiters_lock = threading.Lock()
         self._enqueue_listener: Callable[[TaskCapsule], None] | None = None
         self._state_listeners: list[Callable[[str, dict[str, Any]], None]] = []
         if self.runs_dir is not None:
             self._load_persisted_missions()
+        self._load_chat_history()
+
+    def _load_chat_history(self) -> None:
+        if self._chat_history_path is None or not self._chat_history_path.is_file():
+            return
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            raw = json.loads(self._chat_history_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                self._task_chats = [item for item in raw if isinstance(item, dict) and item.get("chat_id")]
+
+    def _persist_chat_history(self) -> None:
+        if self._chat_history_path is None:
+            return
+        _atomic_json_write(self._chat_history_path, self._task_chats[-500:])
+
+    def record_task_chat(self, account_id: str, task_id: str, chat_id: str) -> bool:
+        """Persist a GemBridge-owned Gemini chat_id to the cleanup whitelist registry."""
+        aid = str(account_id or "").strip()
+        tid = str(task_id or "").strip()
+        cid = str(chat_id or "").strip()
+        if not aid or not tid or not cid:
+            return False
+        with self._lock:
+            cap = self._tasks.get(tid)
+            if cap is not None:
+                existing_meta = [x for x in (cap.metadata.get("gemini_chat_ids") or "").split(",") if x]
+                if cid not in existing_meta:
+                    existing_meta.append(cid)
+                    cap.metadata["gemini_chat_ids"] = ",".join(existing_meta[-20:])
+                    self._persist_task(cap)
+            for entry in self._task_chats:
+                if entry.get("account_id") == aid and entry.get("chat_id") == cid:
+                    if not entry.get("task_id"):
+                        entry["task_id"] = tid
+                        self._persist_chat_history()
+                    return False
+            self._task_chats.append(
+                {
+                    "account_id": aid,
+                    "task_id": tid,
+                    "chat_id": cid,
+                    "recorded_at": utc_now_iso(),
+                    "deleted": False,
+                }
+            )
+            if len(self._task_chats) > 500:
+                self._task_chats = self._task_chats[-500:]
+            self._persist_chat_history()
+            return True
+
+    def list_recorded_chats(
+        self,
+        account_id: str,
+        *,
+        only_undeleted: bool = True,
+        only_terminal: bool = True,
+    ) -> list[str]:
+        """Return whitelisted GemBridge chat_ids eligible for safe deletion on account_id."""
+        aid = str(account_id or "").strip()
+        out: list[str] = []
+        with self._lock:
+            for entry in self._task_chats:
+                if entry.get("account_id") != aid:
+                    continue
+                if only_undeleted and entry.get("deleted"):
+                    continue
+                if only_terminal:
+                    tid = str(entry.get("task_id") or "")
+                    cap = self._tasks.get(tid)
+                    if cap is not None and cap.status in IN_FLIGHT_TASK_STATUSES:
+                        continue
+                cid = str(entry.get("chat_id") or "").strip()
+                if cid and cid not in out:
+                    out.append(cid)
+        return out
+
+    def mark_chat_deleted(self, account_id: str, chat_id: str) -> None:
+        """Mark a whitelisted chat_id as deleted so cleanup stays idempotent."""
+        aid = str(account_id or "").strip()
+        cid = str(chat_id or "").strip()
+        changed = False
+        with self._lock:
+            for entry in self._task_chats:
+                if (
+                    entry.get("account_id") == aid
+                    and entry.get("chat_id") == cid
+                    and not entry.get("deleted")
+                ):
+                    entry["deleted"] = True
+                    entry["deleted_at"] = utc_now_iso()
+                    changed = True
+            if changed:
+                self._persist_chat_history()
 
     def set_enqueue_listener(self, listener: Callable[[TaskCapsule], None] | None) -> None:
         """Register a callback fired whenever a task capsule is enqueued."""

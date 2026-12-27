@@ -128,6 +128,8 @@
         </div>
         <div class="form-row">
           <button id="btn-add-acct" class="btn primary">添加账号</button>
+          <button id="btn-refresh-usage" class="btn secondary small" type="button">刷新用量</button>
+          <button id="btn-toggle-auto-cleanup" class="btn ghost small" type="button">自动清理旧 Task 会话：关</button>
         </div>
         <div id="accounts-grid" class="grid-cards"></div>
       </div>
@@ -190,7 +192,7 @@
         <button class="btn small ghost" data-close-modal>关闭</button>
       </div>
       <table class="usage-table">
-        <thead><tr><th>账号</th><th>Current usage</th><th>Weekly limit</th></tr></thead>
+        <thead><tr><th>账号</th><th>Current usage</th><th>Weekly limit</th><th>预留 / 状态</th></tr></thead>
         <tbody id="accounts-usage-body"></tbody>
       </table>
     </div>
