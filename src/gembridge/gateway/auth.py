@@ -325,7 +325,9 @@ class CapabilityAuth:
                 os.fsync(fh.fileno())
             with contextlib.suppress(OSError):
                 os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, self.store_path)
+            from gembridge.runtime import replace_file_with_retry
+
+            replace_file_with_retry(tmp_path, self.store_path)
         except OSError as exc:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):

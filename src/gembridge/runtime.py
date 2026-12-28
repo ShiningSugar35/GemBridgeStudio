@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -20,6 +22,35 @@ from gembridge import paths
 
 INSTANCE_FILE = "instance.json"
 LOG_MAX_BYTES = 2 * 1024 * 1024
+
+
+def replace_file_with_retry(
+    src: Path | str,
+    dst: Path | str,
+    *,
+    attempts: int = 8,
+    base_delay_s: float = 0.03,
+) -> None:
+    """Atomically replace dst with src, retrying transient Windows sharing/AV locks."""
+    total = max(1, int(attempts))
+    for attempt in range(total):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt >= total - 1:
+                raise
+            time.sleep(base_delay_s * (attempt + 1))
+
+
+def can_use_desktop_shell() -> bool:
+    """Return True on interactive Windows desktops when pywebview is available."""
+    if os.name != "nt":
+        return False
+    headless = os.environ.get("GEMBRIDGE_HEADLESS", "").strip().lower()
+    if headless in ("1", "true", "yes", "on"):
+        return False
+    return importlib.util.find_spec("webview") is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +248,7 @@ def desktop_argv(
     workspace: Path | None = None,
     host: str | None = None,
     tray: bool = True,
+    minimized: bool = False,
     wait_for_exit: int | None = None,
     frozen: bool | None = None,
 ) -> list[str]:
@@ -236,7 +268,39 @@ def desktop_argv(
         argv += ["--host", host]
     if not tray:
         argv.append("--no-tray")
+    if minimized:
+        argv.append("--minimized")
     return argv
+
+
+def preferred_background_argv(
+    *,
+    workspace: Path | None = None,
+    host: str | None = None,
+    tray: bool = True,
+    minimized: bool = True,
+    open_browser: bool = False,
+    wait_for_exit: int | None = None,
+    frozen: bool | None = None,
+) -> list[str]:
+    """Prefer the native desktop+tray shell on Windows; fall back to CLI serve elsewhere."""
+    if tray and can_use_desktop_shell():
+        return desktop_argv(
+            workspace=workspace,
+            host=host,
+            tray=True,
+            minimized=minimized,
+            wait_for_exit=wait_for_exit,
+            frozen=frozen,
+        )
+    return serve_argv(
+        workspace=workspace,
+        host=host,
+        tray=bool(tray and os.name == "nt"),
+        open_browser=open_browser,
+        wait_for_exit=wait_for_exit,
+        frozen=frozen,
+    )
 
 
 class ServerControl:
@@ -251,6 +315,9 @@ class ServerControl:
         tray: bool,
         host_arg: str | None = None,
         desktop: bool = False,
+        minimized: bool = False,
+        enable_exit_watchdog: bool = False,
+        shutdown_watchdog_s: float = 12.0,
         on_show: Callable[[], None] | None = None,
         on_shutdown: Callable[[], None] | None = None,
     ) -> None:
@@ -260,8 +327,12 @@ class ServerControl:
         self.tray = tray
         self.host_arg = host_arg
         self.desktop = desktop
+        self.minimized = minimized
+        self.enable_exit_watchdog = enable_exit_watchdog
+        self.shutdown_watchdog_s = max(1.0, float(shutdown_watchdog_s))
         self._on_show = on_show
         self._on_shutdown = on_shutdown
+        self._watchdog_armed = False
         self.server: Any = None  # uvicorn.Server, attached by cmd_serve / desktop
 
     @property
@@ -282,6 +353,7 @@ class ServerControl:
                 workspace=self.workspace,
                 host=self.host_arg,
                 tray=self.tray,
+                minimized=bool(self.minimized and not open_browser),
                 wait_for_exit=os.getpid(),
             )
             return spawn_detached(argv, log_path=self.log_path, cwd=target_cwd)
@@ -294,6 +366,18 @@ class ServerControl:
         )
         return spawn_detached(argv, log_path=self.log_path, cwd=target_cwd)
 
+    def _arm_exit_watchdog(self) -> None:
+        if not self.enable_exit_watchdog or self._watchdog_armed:
+            return
+        self._watchdog_armed = True
+        delay = self.shutdown_watchdog_s
+
+        def _force_exit() -> None:
+            time.sleep(delay)
+            os._exit(0)
+
+        threading.Thread(target=_force_exit, daemon=True, name="gembridge-exit-watchdog").start()
+
     def request_shutdown(self) -> None:
         with contextlib.suppress(Exception):
             clear_instance(self.state_dir, pid=os.getpid())
@@ -302,3 +386,4 @@ class ServerControl:
                 self._on_shutdown()
         if self.server is not None:
             self.server.should_exit = True
+            self._arm_exit_watchdog()

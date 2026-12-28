@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -142,6 +143,7 @@ class RestartRequest(BaseModel):
 
 class ConnectGeminiRequest(BaseModel):
     target: str = "connector"
+    account_id: str | None = None
 
 
 class AccountLabelRequest(BaseModel):
@@ -174,12 +176,22 @@ class ConfigStore:
             return AppConfig()
 
     def save(self, config: AppConfig) -> None:
-        tmp = self.config_path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(config.model_dump(), indent=2, ensure_ascii=True) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, self.config_path)
+        from gembridge.runtime import replace_file_with_retry
+
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".cfg_", suffix=".tmp", dir=str(self.state_dir))
+        try:
+            raw = (json.dumps(config.model_dump(), indent=2, ensure_ascii=True) + "\n").encode(
+                "utf-8"
+            )
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+            replace_file_with_retry(tmp_name, self.config_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
 
     def ensure_auth_keys(self, config: AppConfig) -> AppConfig:
         """Guarantee stable persisted hub_key and worker_keys across service restarts."""
@@ -682,6 +694,10 @@ def attach_ui(
                     "profile_dir": str(s.profile_dir),
                     "hibernated": s.hibernated,
                     "needs_human": s.needs_human,
+                    "needs_human_reason": getattr(s, "needs_human_reason", None),
+                    "consecutive_unclaimed_handshakes": int(
+                        getattr(s, "consecutive_unclaimed_handshakes", 0)
+                    ),
                     "visible": s.visible,
                     "worker_mcp_url": f"{public_base}/mcp/worker-{s.config.account_id}/{wkey}",
                     "model_mode": s.config.model_mode,
@@ -707,6 +723,7 @@ def attach_ui(
             ),
             "max_concurrent_tabs_per_account": int(pool.max_concurrent_tabs_per_account),
             "auto_delete_task_chats": bool(pool.auto_delete_task_chats),
+            "background_visible": bool(pool.is_background_visible()),
             "hub_url": f"{public_base}/mcp/hub/{hub.auth.hub_key}",
             "mcp_url": f"{public_base}/mcp",
             "direct_url": f"{public_base}/mcp/{hub.auth.hub_key}",
@@ -916,15 +933,27 @@ def attach_ui(
     async def api_connect_gemini(body: ConnectGeminiRequest) -> dict[str, Any]:
         from gembridge.browser.gemini_link import open_gemini_page
 
+        if body.account_id and body.account_id not in pool.slots:
+            raise HTTPException(status_code=404, detail=f"Account not found: {body.account_id}")
         mcp_url = f"{_public_base()}/mcp"
         if body.target == "connector":
             url = f"https://gemini.google.com/u/0/customize/connectors?mcp_url={quote(mcp_url, safe='')}"
-            res = await open_gemini_page(pool, url, fill_text=mcp_url)
+            res = await open_gemini_page(
+                pool, url, fill_text=mcp_url, account_id=body.account_id
+            )
         elif body.target == "devmode":
             url = "https://gemini.google.com/devmode"
-            res = await open_gemini_page(pool, url)
+            res = await open_gemini_page(pool, url, account_id=body.account_id)
         else:
             raise HTTPException(status_code=400, detail="target must be connector or devmode")
+        target_aid = body.account_id or (
+            str(res["account_id"]) if isinstance(res.get("account_id"), str) else None
+        )
+        if target_aid and target_aid in pool.slots:
+            s = pool.slots[target_aid]
+            s.consecutive_unclaimed_handshakes = 0
+            s.needs_human = False
+            s.needs_human_reason = None
         return {"ok": True, "url": url, **res}
 
     @router.post("/api/config/rotate-key")
@@ -1288,6 +1317,10 @@ def attach_ui(
 
         if account_id not in pool.slots:
             raise HTTPException(status_code=404, detail=f"Account not found: {account_id}")
+        slot = pool.slots[account_id]
+        slot.consecutive_unclaimed_handshakes = 0
+        slot.needs_human = False
+        slot.needs_human_reason = None
         res = await open_gemini_page(
             pool, "https://gemini.google.com/app", account_id=account_id
         )
@@ -1477,6 +1510,12 @@ def attach_ui(
             "message": f"已应用模型：{slot.config.custom_model_label}",
             "candidates": candidates,
         }
+
+    @router.post("/api/accounts/visibility")
+    async def api_toggle_all_visibility(body: VisibilityToggleRequest) -> dict[str, Any]:
+        pool._background_visible = bool(body.visible)
+        await pool.set_all_visibility(bool(body.visible))
+        return {"visible": bool(pool.is_background_visible())}
 
     @router.post("/api/accounts/{account_id}/visibility")
     async def api_toggle_account_visibility(

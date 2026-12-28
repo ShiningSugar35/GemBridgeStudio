@@ -54,6 +54,9 @@ async def resume_account(
     if not slot.paused:
         return {"found": True, "paused": False, "resumed_tasks": [], "notified_tabs": 0}
     slot.paused = False
+    slot.consecutive_unclaimed_handshakes = 0
+    slot.needs_human = False
+    slot.needs_human_reason = None
     if getattr(slot, "config", None) is not None:
         slot.config.paused = False
     notified = 0

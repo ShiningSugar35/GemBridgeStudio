@@ -232,7 +232,7 @@ def cmd_wake(args: argparse.Namespace) -> int:
             print("GemBridge already running.")
         return 0
     runtime.spawn_detached(
-        runtime.serve_argv(tray=False),
+        runtime.preferred_background_argv(tray=True, minimized=True),
         log_path=state_dir / "logs" / "gembridge.log",
         cwd=paths.project_root(),
     )
@@ -285,6 +285,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
     existing = runtime.find_running_instance(state_dir, host, port)
     if existing is not None:
         _report_running(existing, configured_port=port)
+        try:
+            shown = _post_local(existing.host, existing.port, "/api/system/show")
+            if bool(shown.get("shown")):
+                return 0
+        except (httpx.HTTPError, ValueError):
+            pass
         _open_console(existing.url)
         return 0
     if runtime.port_in_use(host, port):
@@ -372,7 +378,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     _cfg0, host, port = _effective_endpoint(state_dir, cli_port=args.port, cli_host=args.host)
 
     if args.wait_for_exit:
-        runtime.wait_until(lambda: not runtime.pid_alive(args.wait_for_exit), 30.0)
+        runtime.wait_until(lambda: not runtime.pid_alive(args.wait_for_exit), 45.0)
         runtime.wait_until(lambda: not runtime.port_in_use(host, port), 20.0)
 
     existing = runtime.find_running_instance(state_dir, host, port)
@@ -419,6 +425,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         workspace=ws,
         tray=use_tray,
         host_arg=args.host,
+        enable_exit_watchdog=True,
         on_shutdown=_on_shutdown,
     )
     control.server = server

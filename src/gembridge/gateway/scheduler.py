@@ -113,6 +113,13 @@ class BackgroundMissionScheduler:
             return
         if event == "task/claimed":
             cap = self.hub.task_store.get_task(tid)
+            claimed_aid = str(payload.get("account_id") or (cap.account_id if cap else "") or "")
+            if claimed_aid:
+                c_slot = self.worker_pool.slots.get(claimed_aid)
+                if c_slot is not None:
+                    c_slot.consecutive_unclaimed_handshakes = 0
+                    c_slot.needs_human = False
+                    c_slot.needs_human_reason = None
             iv = compute_base_supervise_interval_s(cap)
             self._current_interval[tid] = iv
             self._next_check_at[tid] = time.monotonic() + iv
@@ -369,6 +376,22 @@ class BackgroundMissionScheduler:
         for m in self.hub.task_store.list_missions():
             if m.task_id == tid:
                 self.supervisor._clear_trackers(m.mission_id)
+
+        slot = self.worker_pool.slots.get(account_id)
+        if slot is not None:
+            slot.consecutive_unclaimed_handshakes += 1
+            if is_oauth_invalid_client:
+                slot.needs_human = True
+                slot.needs_human_reason = (
+                    "GemBridge OAuth 凭证已失效（invalid_client），"
+                    "请点击『连接器授权』删除旧 GemBridge 后重新绑定。"
+                )
+            elif slot.consecutive_unclaimed_handshakes >= 2:
+                slot.needs_human = True
+                slot.needs_human_reason = (
+                    "GemBridge 连接器连续未响应（get_pending_task 未被调用），"
+                    "请点击『连接器授权』检查该账号的 Gemini 已关联应用。"
+                )
 
         excl = _excluded_accounts_for(capsule)
         excl.add(account_id)
