@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, unquote_plus, urlencode, urlparse
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-DEFAULT_REFRESH_GRACE_S = 60.0
+DEFAULT_REFRESH_GRACE_S = 600.0
 DEFAULT_OAUTH_STORE_FILENAME = "oauth_state.json"
 MAX_STORED_OAUTH_CLIENTS = 200
 MAX_STORED_OAUTH_TOKENS = 500
@@ -561,6 +561,7 @@ class CapabilityAuth:
         refresh_token: str,
         *,
         client_id: str | None = None,
+        rotate_refresh: bool = True,
     ) -> tuple[OAuthTokenRecord, bool]:
         if not refresh_token:
             raise ValueError("Invalid refresh_token.")
@@ -589,8 +590,27 @@ class CapabilityAuth:
             if client_id and not constant_time_eq(old.client_id, client_id):
                 raise ValueError("refresh_token client mismatch.")
 
-            self.refresh_tokens.pop(refresh_token, None)
             self.tokens.pop(old.access_token, None)
+            if not rotate_refresh:
+                # RFC 6749 §6: confidential clients keep a stable refresh_token so delayed
+                # multi-instance retries from connectors (e.g. Google MCP) never kill auth.
+                new_rec = OAuthTokenRecord(
+                    access_token=f"gb_at_{secrets.token_urlsafe(24)}",
+                    refresh_token=refresh_token,
+                    client_id=old.client_id,
+                    scope=old.scope,
+                    expires_at=now + OAUTH_TOKEN_TTL_S,
+                )
+                self.tokens[new_rec.access_token] = new_rec
+                self.refresh_tokens[refresh_token] = new_rec
+                if self.refresh_grace_s > 0:
+                    grace_until = now + self.refresh_grace_s
+                    self._grace_access[old.access_token] = grace_until
+                    self._grace_clients[old.access_token] = old.client_id
+                self._save_store_locked()
+                return new_rec, False
+
+            self.refresh_tokens.pop(refresh_token, None)
             new_rec = self._mint_tokens_locked(old.client_id, old.scope, save=False)
             if self.refresh_grace_s > 0:
                 grace_until = now + self.refresh_grace_s
@@ -605,8 +625,13 @@ class CapabilityAuth:
         refresh_token: str,
         *,
         client_id: str | None = None,
+        rotate_refresh: bool = True,
     ) -> OAuthTokenRecord:
-        rec, _ = self._refresh_with_meta(refresh_token, client_id=client_id)
+        rec, _ = self._refresh_with_meta(
+            refresh_token,
+            client_id=client_id,
+            rotate_refresh=rotate_refresh,
+        )
         return rec
 
 
@@ -866,6 +891,7 @@ def create_oauth_router(auth: CapabilityAuth) -> APIRouter:
                 tok, replayed = auth._refresh_with_meta(
                     form.get("refresh_token", ""),
                     client_id=client_id or None,
+                    rotate_refresh=not client_authenticated,
                 )
                 auth._emit(
                     "oauth/token_refreshed",
