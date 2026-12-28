@@ -347,20 +347,70 @@ class CDPClient:
         with contextlib.suppress(Exception):
             await self.send("Target.activateTarget", {"targetId": target_id})
 
-    async def ensure_page_session(self, target_id: str | None = None) -> str | None:
-        """Ensure an active flattened Page session exists, never attaching dirty /app/<id> tabs."""
+    @staticmethod
+    def _is_clean_gemini_app_url(url: str) -> bool:
+        low = (url or "").lower().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        if "gemini.google.com" not in low:
+            return False
+        if "gemini.google.com/app/" in low:
+            return False
+        return low.endswith("/app")
+
+    async def ensure_page_session(
+        self,
+        target_id: str | None = None,
+        *,
+        require_app_page: bool = False,
+    ) -> str | None:
+        """Ensure an active flattened Page session exists, preferring clean /app root tabs."""
         if target_id:
             return await self.attach_to_target(target_id)
         if self._default_session_id is not None:
-            return self._default_session_id
+            if not require_app_page:
+                return self._default_session_id
+            cur_url = None
+            try:
+                cur_url = await self.get_current_url(session_id=self._default_session_id)
+            except RuntimeError:
+                self.evict_session(self._default_session_id)
+            if self._default_session_id is not None and (
+                cur_url is None or self._is_clean_gemini_app_url(cur_url) or "/app/" in cur_url.lower()
+            ):
+                return self._default_session_id
         targets = await self.list_targets()
         pages = [t for t in targets if t.get("type") == "page" and t.get("targetId")]
-        if not pages:
+        if not pages and not require_app_page:
             return None
 
         def _is_dirty_history(u: str) -> bool:
             low = u.lower().split("?", 1)[0].split("#", 1)[0].rstrip("/")
             return "gemini.google.com/app/" in low
+
+        clean_app = [
+            t for t in pages if self._is_clean_gemini_app_url(str(t.get("url") or ""))
+        ]
+        if clean_app:
+            sid = await self.attach_to_target(str(clean_app[0]["targetId"]))
+            if sid:
+                self._default_session_id = sid
+            return sid
+
+        if require_app_page:
+            any_app = [
+                t
+                for t in pages
+                if "gemini.google.com" in str(t.get("url") or "").lower()
+                and "/app/" in str(t.get("url") or "").lower()
+            ]
+            if any_app:
+                return await self.attach_to_target(str(any_app[0]["targetId"]))
+            new_tid = await self.create_tab("https://gemini.google.com/app")
+            if new_tid:
+                sid = await self.attach_to_target(new_tid)
+                if sid:
+                    self._default_session_id = sid
+                return sid
+            return None
 
         clean_gemini = [
             t
@@ -932,13 +982,168 @@ class CDPClient:
             "})()"
         )
 
-    async def _type_mention_via_cdp_keys(
+    @staticmethod
+    def _select_mention_popup_and_focus_end_js(app_name: str) -> str:
+        """Click visible @mention autocomplete item if present, then place caret at composer end."""
+        app_json = json.dumps(app_name, ensure_ascii=True)
+        return (
+            "(async () => {"
+            "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+            "  const box = document.querySelector("
+            "    'rich-textarea [contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], .ql-editor[contenteditable=\"true\"], textarea'"
+            "  );"
+            "  if (!box) return { ok: false, clicked_popup: false };"
+            f"  const lowApp = ({app_json}).toLowerCase();"
+            "  const popupSel = '[role=\"listbox\"] [role=\"option\"], [role=\"menu\"] [role=\"menuitem\"], "
+            ".mat-mdc-option, .at-mentions-v2-item, .cdk-overlay-pane [role=\"option\"], "
+            ".cdk-overlay-pane [role=\"menuitem\"], [data-test-id*=\"mention\"] [role=\"option\"]';"
+            "  let candidate = null;"
+            "  const deadline = Date.now() + 700;"
+            "  while (Date.now() < deadline && !candidate) {"
+            "    const opts = Array.from(document.querySelectorAll(popupSel));"
+            "    candidate = opts.find((el) => {"
+            "      if (el === box || (typeof box.contains === 'function' && box.contains(el))) return false;"
+            "      if (el.closest?.('nav, [role=\"navigation\"], bard-sidenav')) return false;"
+            "      const label = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '')).toLowerCase();"
+            "      return label.includes(lowApp);"
+            "    }) || null;"
+            "    if (!candidate) await sleep(90);"
+            "  }"
+            "  let clicked = false;"
+            "  if (candidate && typeof candidate.click === 'function') {"
+            "    candidate.click();"
+            "    clicked = true;"
+            "    await sleep(140);"
+            "  }"
+            "  box.focus();"
+            "  if (!('value' in box)) {"
+            "    try {"
+            "      const target = box.querySelector('p:last-of-type') || box;"
+            "      const sel = window.getSelection?.();"
+            "      if (sel) {"
+            "        const range = document.createRange();"
+            "        range.selectNodeContents(target);"
+            "        range.collapse(false);"
+            "        sel.removeAllRanges();"
+            "        sel.addRange(range);"
+            "      }"
+            "    } catch (_) {}"
+            "  }"
+            "  return { ok: true, clicked_popup: clicked };"
+            "})()"
+        )
+
+    @staticmethod
+    def _verify_composer_probe_and_send_js(
+        expected_probe: str,
+        suffix_fallback: str,
+        *,
+        force_send: bool = False,
+    ) -> str:
+        """Verify expected suffix/text landed in Quill or Lexical composer, then click Send."""
+        probe_json = json.dumps(expected_probe, ensure_ascii=True)
+        suffix_json = json.dumps(suffix_fallback, ensure_ascii=True)
+        force_json = json.dumps(bool(force_send), ensure_ascii=True)
+        return (
+            "(async () => {"
+            "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+            "  const box = document.querySelector("
+            "    'rich-textarea [contenteditable=\"true\"], div[contenteditable=\"true\"][role=\"textbox\"], .ql-editor[contenteditable=\"true\"], textarea'"
+            "  );"
+            "  if (!box) return { sent: false, needs_retry: false };"
+            f"  const probe = {probe_json};"
+            f"  const suffix = {suffix_json};"
+            f"  const forceSend = {force_json};"
+            "  await sleep(100);"
+            "  const readText = () => String(('value' in box) ? (box.value || '') : (box.innerText || ''));"
+            "  if (probe && !readText().includes(probe)) {"
+            "    if (!forceSend) {"
+            "      box.focus();"
+            "      if (!('value' in box)) {"
+            "        try {"
+            "          const target = box.querySelector('p:last-of-type') || box;"
+            "          const sel = window.getSelection?.();"
+            "          if (sel) {"
+            "            const range = document.createRange();"
+            "            range.selectNodeContents(target);"
+            "            range.collapse(false);"
+            "            sel.removeAllRanges();"
+            "            sel.addRange(range);"
+            "          }"
+            "        } catch (_) {}"
+            "      }"
+            "      return { sent: false, needs_retry: true };"
+            "    }"
+            "    box.focus();"
+            "    if ('value' in box) {"
+            "      box.value = (box.value || '') + suffix;"
+            "      try { box.dispatchEvent(new InputEvent('input', {bubbles: true, data: suffix})); } catch (_) {}"
+            "    } else {"
+            "      try {"
+            "        const target = box.querySelector('p:last-of-type') || box;"
+            "        const sel = window.getSelection?.();"
+            "        if (sel) {"
+            "          const range = document.createRange();"
+            "          range.selectNodeContents(target);"
+            "          range.collapse(false);"
+            "          sel.removeAllRanges();"
+            "          sel.addRange(range);"
+            "        }"
+            "        document.execCommand('insertText', false, suffix);"
+            "      } catch (_) {}"
+            "    }"
+            "    await sleep(100);"
+            "  }"
+            "  const sendSel = 'button[aria-label=\"Send\" i], button[aria-label=\"Send message\" i], "
+            "button[aria-label=\"发送\"], button[aria-label=\"发送消息\"], button.send-button, "
+            "button[data-test-id*=\"send\"]';"
+            "  const findSendBtn = () => {"
+            "    const scope = box.closest?.('input-area-v2, .input-area-container, .input-area, "
+            ".text-input-field, form, [class*=\"input-area\"]') || null;"
+            "    const roots = scope ? [scope, document] : [document];"
+            "    for (const root of roots) {"
+            "      const hit = Array.from(root.querySelectorAll(sendSel)).find((btn) => {"
+            "        if (btn.closest?.('nav, [role=\"navigation\"], bard-sidenav')) return false;"
+            "        const aria = (btn.getAttribute?.('aria-label') || '').trim();"
+            "        if (/更多选项|more options/i.test(aria)) return false;"
+            "        if (btn.classList?.contains('mat-mdc-menu-trigger')) return false;"
+            "        return true;"
+            "      });"
+            "      if (hit) return hit;"
+            "    }"
+            "    return null;"
+            "  };"
+            "  const sendBtn = findSendBtn();"
+            "  if (sendBtn && !sendBtn.disabled) {"
+            "    sendBtn.click();"
+            "  } else {"
+            "    box.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', bubbles: true}));"
+            "  }"
+            "  const genSel = 'button[aria-label*=\"Stop\" i], button[aria-label*=\"停止\"], "
+            "[data-generating=\"true\"], [aria-busy=\"true\"], mat-progress-spinner, .stop-icon, [data-test-id*=\"stop\"]';"
+            "  const isActiveGen = () => Array.from(document.querySelectorAll(genSel)).some((el) => {"
+            "    const tid = (el.getAttribute?.('data-test-id') || '').toLowerCase();"
+            "    if (tid === 'loading-content-spinner' || tid.includes('loading-content')) return false;"
+            "    if (el.closest?.('nav, [role=\"navigation\"], bard-sidenav, .sidenav, [data-test-id*=\"sidenav\"]')) return false;"
+            "    const aria = (el.getAttribute?.('aria-label') || '').toLowerCase();"
+            "    if ((el.tagName === 'MAT-PROGRESS-SPINNER' || el.getAttribute?.('aria-busy') === 'true') && /加载|loading|gem|对话|history|recent/.test(aria)) return false;"
+            "    return true;"
+            "  });"
+            "  for (let i = 0; i < 4; i++) {"
+            "    if (isActiveGen()) break;"
+            "    if (!readText().trim()) break;"
+            "    await sleep(80);"
+            "  }"
+            "  return { sent: true, needs_retry: false };"
+            "})()"
+        )
+
+    async def _clear_composer_via_cdp(
         self,
-        app_name: str,
         *,
         session_id: str | None = None,
     ) -> bool:
-        """Type @<app_name> via real CDP key events so Gemini's at-mentions-v2 popup opens."""
+        """Focus composer and clear via real CDP Ctrl+A + Backspace (Lexical + Quill safe)."""
         if self._handler is not None or self._ws is None:
             return False
         focused = await self.evaluate_js(
@@ -948,13 +1153,65 @@ class CDPClient:
             "  );"
             "  if (!box) return false;"
             "  box.focus();"
-            "  try { document.execCommand('selectAll'); document.execCommand('delete'); } catch (_) {}"
-            "  if ('value' in box) { box.value = ''; } else if ((box.innerText || '').trim()) { box.innerText = ''; }"
             "  return true;"
             "})()",
             session_id=session_id,
         )
         if not focused:
+            return False
+        await self.send(
+            "Input.dispatchKeyEvent",
+            {
+                "type": "keyDown",
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "modifiers": 2,
+            },
+            session_id=session_id,
+        )
+        await self.send(
+            "Input.dispatchKeyEvent",
+            {
+                "type": "keyUp",
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "modifiers": 2,
+            },
+            session_id=session_id,
+        )
+        await self.send(
+            "Input.dispatchKeyEvent",
+            {
+                "type": "keyDown",
+                "key": "Backspace",
+                "code": "Backspace",
+                "windowsVirtualKeyCode": 8,
+            },
+            session_id=session_id,
+        )
+        await self.send(
+            "Input.dispatchKeyEvent",
+            {
+                "type": "keyUp",
+                "key": "Backspace",
+                "code": "Backspace",
+                "windowsVirtualKeyCode": 8,
+            },
+            session_id=session_id,
+        )
+        await asyncio.sleep(0.08)
+        return True
+
+    async def _type_mention_via_cdp_keys(
+        self,
+        app_name: str,
+        *,
+        session_id: str | None = None,
+    ) -> bool:
+        """Type @<app_name> via real CDP key events so Quill popup or Lexical @mention activates."""
+        if not await self._clear_composer_via_cdp(session_id=session_id):
             return False
         text = f"@{app_name}"
         for ch in text:
@@ -967,8 +1224,53 @@ class CDPClient:
                 up["modifiers"] = 8
             await self.send("Input.dispatchKeyEvent", down, session_id=session_id)
             await self.send("Input.dispatchKeyEvent", up, session_id=session_id)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.45)
         return True
+
+    async def _inject_mention_and_suffix(
+        self,
+        *,
+        app_name: str,
+        suffix_text: str,
+        fallback_full_text: str,
+        expected_probe: str,
+        session_id: str | None = None,
+    ) -> None:
+        sid = self._effective_session(session_id)
+        typed_live = await self._type_mention_via_cdp_keys(app_name, session_id=sid)
+        if not typed_live:
+            js = self._composer_mention_and_send_js(
+                app_name,
+                suffix_text,
+                fallback_full_text,
+                skip_prefix_insert=False,
+            )
+            await self.evaluate_js(js, session_id=sid)
+            return
+
+        await self.evaluate_js(
+            self._select_mention_popup_and_focus_end_js(app_name),
+            session_id=sid,
+        )
+        await self.send("Input.insertText", {"text": suffix_text}, session_id=sid)
+        check = await self.evaluate_js(
+            self._verify_composer_probe_and_send_js(
+                expected_probe,
+                suffix_text,
+                force_send=False,
+            ),
+            session_id=sid,
+        )
+        if isinstance(check, dict) and check.get("needs_retry"):
+            await self.send("Input.insertText", {"text": suffix_text}, session_id=sid)
+            await self.evaluate_js(
+                self._verify_composer_probe_and_send_js(
+                    expected_probe,
+                    suffix_text,
+                    force_send=True,
+                ),
+                session_id=sid,
+            )
 
     async def inject_task_trigger(
         self,
@@ -978,16 +1280,14 @@ class CDPClient:
         session_id: str | None = None,
     ) -> str:
         """Instantiate @GemBridge Mention Chip and submit the short Task Capsule trigger."""
-        sid = self._effective_session(session_id)
         trigger = capsule.short_trigger(app_name)
-        typed_live = await self._type_mention_via_cdp_keys(app_name, session_id=sid)
-        js = self._composer_mention_and_send_js(
-            app_name,
-            capsule.short_trigger_suffix(),
-            trigger,
-            skip_prefix_insert=typed_live,
+        await self._inject_mention_and_suffix(
+            app_name=app_name,
+            suffix_text=capsule.short_trigger_suffix(),
+            fallback_full_text=trigger,
+            expected_probe=capsule.task_id,
+            session_id=session_id,
         )
-        await self.evaluate_js(js, session_id=sid)
         return trigger
 
     async def inject_handoff_trigger(
@@ -998,16 +1298,14 @@ class CDPClient:
         session_id: str | None = None,
     ) -> str:
         """Instantiate @GemBridge Mention Chip and submit the Fresh-Tab Baton Handoff trigger."""
-        sid = self._effective_session(session_id)
         trigger = capsule.handoff_trigger(app_name)
-        typed_live = await self._type_mention_via_cdp_keys(app_name, session_id=sid)
-        js = self._composer_mention_and_send_js(
-            app_name,
-            capsule.handoff_trigger_suffix(),
-            trigger,
-            skip_prefix_insert=typed_live,
+        await self._inject_mention_and_suffix(
+            app_name=app_name,
+            suffix_text=capsule.handoff_trigger_suffix(),
+            fallback_full_text=trigger,
+            expected_probe=capsule.task_id,
+            session_id=session_id,
         )
-        await self.evaluate_js(js, session_id=sid)
         return trigger
 
     async def is_blank_conversation_page(self, *, session_id: str | None = None) -> bool:
@@ -1275,6 +1573,16 @@ class CDPClient:
     async def send_prompt_text(self, text: str, *, session_id: str | None = None) -> bool:
         """Inject plain text into Gemini's composer and submit it (no model picker changes)."""
         sid = self._effective_session(session_id)
+        if await self._clear_composer_via_cdp(session_id=sid):
+            await self.send("Input.insertText", {"text": text}, session_id=sid)
+            probe = text.strip()[:16]
+            res = await self.evaluate_js(
+                self._verify_composer_probe_and_send_js(probe, text, force_send=True),
+                session_id=sid,
+            )
+            if isinstance(res, dict):
+                return bool(res.get("sent"))
+            return bool(res)
         js = self._composer_insert_and_send_js(text)
         return bool(await self.evaluate_js(js, session_id=sid))
 

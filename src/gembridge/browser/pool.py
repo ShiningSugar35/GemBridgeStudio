@@ -480,7 +480,14 @@ class MultiAccountWorkerPool:
         slot.visible = visible
         slot.last_active_at = time.monotonic()
         page_sid = await client.ensure_page_session()
-        await client.install_visibility_lock(session_id=page_sid)
+        try:
+            await client.install_visibility_lock(session_id=page_sid)
+        except RuntimeError as exc:
+            if "-32001" not in str(exc) and "session with given id not found" not in str(exc).lower():
+                raise
+            client.evict_session(page_sid)
+            page_sid = await client.ensure_page_session()
+            await client.install_visibility_lock(session_id=page_sid)
         await install_auto_allow_via_cdp(client, self.app_names, session_id=page_sid)
         return slot
 

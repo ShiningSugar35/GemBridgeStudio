@@ -423,7 +423,23 @@ function scheduleAutoSaveReserve(id) {
   reserveSaveTimers.set(id, timer);
 }
 
-async function loadAccounts() {
+async function loadAccounts(opts = {}) {
+  const resetDrafts = Boolean(opts && opts.resetDrafts);
+  const draftModes = new Map();
+  if (!resetDrafts) {
+    document.querySelectorAll("[data-acct-mode]").forEach((sel) => {
+      const id = sel.dataset.acctMode;
+      const inp = document.querySelector(`[data-acct-custom-input="${id}"]`);
+      const acct = (state.accounts || []).find((x) => x.account_id === id);
+      const savedMode = acct ? acct.model_mode : "auto";
+      const savedLabel = acct ? (acct.custom_model_label || "").replace(/[^A-Za-z0-9]/g, "") : "";
+      const curVal = inp ? inp.value.replace(/[^A-Za-z0-9]/g, "") : "";
+      const focused = document.activeElement === sel || (inp && document.activeElement === inp);
+      if (focused || sel.value !== savedMode || (sel.value === "custom" && curVal !== savedLabel)) {
+        draftModes.set(id, { mode: sel.value, input: curVal });
+      }
+    });
+  }
   const list = await api("/api/accounts");
   state.accounts = list;
   if (!list.length) {
@@ -431,9 +447,12 @@ async function loadAccounts() {
     return;
   }
   $("accounts-grid").innerHTML = list.map((a) => {
-    const isCustom = a.model_mode === "custom";
+    const draft = draftModes.get(a.account_id);
+    const isCustom = draft ? draft.mode === "custom" : a.model_mode === "custom";
     const customHidden = isCustom ? "" : "hidden";
-    const echoModel = (a.custom_model_label || "").replace(/[^A-Za-z0-9]/g, "");
+    const echoModel = draft
+      ? draft.input
+      : (a.custom_model_label || "").replace(/[^A-Za-z0-9]/g, "");
     const paused = !!a.paused;
     const needsHuman = !!a.needs_human;
     const usage = a.usage || null;
