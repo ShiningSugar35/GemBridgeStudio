@@ -771,6 +771,7 @@ def attach_ui(
             if cfg is None:
                 continue
             cfg.needs_human = False
+            cfg.paused = bool(slot.paused)
             cfg.usage = slot.usage.to_dict() if slot.usage is not None else None
             if slot.config.email:
                 cfg.email = slot.config.email
@@ -1279,6 +1280,7 @@ def attach_ui(
         if body.paused:
             notice = f"账号 {account_id} 已被用户暂停"
             res = await pause_account(account_id, pool=pool, hub=hub, notice=notice)
+            _sync_account_cfg(pool.slots[account_id].config)
             await asyncio.sleep(1.5)
             with contextlib.suppress(Exception):
                 await pool.hibernate_slot(account_id)
@@ -1286,6 +1288,7 @@ def attach_ui(
         else:
             sched = getattr(app.state, "scheduler", None)
             res = await resume_account(account_id, pool=pool, hub=hub, scheduler=sched)
+            _sync_account_cfg(pool.slots[account_id].config)
         return {"account_id": account_id, **res}
 
     @router.post("/api/accounts/{account_id}/open-gemini")

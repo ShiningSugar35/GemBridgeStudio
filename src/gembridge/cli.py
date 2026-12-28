@@ -21,6 +21,7 @@ from gembridge.backends import ExecutionBackend, LocalBackend, build_backend_fro
 from gembridge.browser import BrowserEnvironmentResolver, MultiAccountWorkerPool
 from gembridge.core.models import AppConfig, WorkspaceRoot
 from gembridge.gateway import CapabilityAuth, GemBridgeHub
+from gembridge.gateway.auth import DEFAULT_OAUTH_STORE_FILENAME
 from gembridge.integrations import (
     export_claude_code_mcp,
     export_cursor_mcp,
@@ -117,7 +118,11 @@ def _bootstrap_runtime(
             output_max_bytes=cfg.output_max_bytes,
         )
 
-    auth = CapabilityAuth(hub_key=cfg.hub_key, worker_keys=dict(cfg.worker_keys))
+    auth = CapabilityAuth(
+        hub_key=cfg.hub_key,
+        worker_keys=dict(cfg.worker_keys),
+        store_path=sdir / DEFAULT_OAUTH_STORE_FILENAME,
+    )
     hub = GemBridgeHub(
         backends,
         default_backend_id=cfg.default_backend_id,

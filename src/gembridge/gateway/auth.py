@@ -3,17 +3,35 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import html
 import json
+import os
 import secrets
+import tempfile
+import threading
 import time
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, unquote_plus, urlencode, urlparse
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+DEFAULT_REFRESH_GRACE_S = 60.0
+DEFAULT_OAUTH_STORE_FILENAME = "oauth_state.json"
+MAX_STORED_OAUTH_CLIENTS = 200
+MAX_STORED_OAUTH_TOKENS = 500
+MAX_EXPIRED_FINGERPRINTS = 200
+OAUTH_TOKEN_TTL_S = 3600.0
+
+
+def _token_fingerprint(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
 
 
 def generate_capability_key() -> str:
@@ -68,15 +86,170 @@ class CapabilityAuth:
         worker_keys: dict[str, str] | None = None,
         pairing_code: str | None = None,
         auto_approve_oauth: bool = False,
+        store_path: Path | None = None,
+        refresh_grace_s: float = DEFAULT_REFRESH_GRACE_S,
+        event_listener: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.hub_key: str = hub_key or generate_capability_key()
         self.worker_keys: dict[str, str] = dict(worker_keys or {})
         self.pairing_code: str | None = pairing_code
         self.auto_approve_oauth = auto_approve_oauth
+        self.store_path: Path | None = Path(store_path) if store_path is not None else None
+        self.refresh_grace_s: float = max(0.0, float(refresh_grace_s))
+        self.event_listener = event_listener
+        self._lock = threading.RLock()
         self.clients: dict[str, OAuthClient] = {}
         self.auth_codes: dict[str, OAuthAuthCode] = {}
         self.tokens: dict[str, OAuthTokenRecord] = {}
         self.refresh_tokens: dict[str, OAuthTokenRecord] = {}
+        self._retired_refresh: dict[str, tuple[OAuthTokenRecord, float]] = {}
+        self._grace_access: dict[str, float] = {}
+        self._expired_fingerprints: dict[str, float] = {}
+        self._load_store()
+
+    def set_event_listener(self, listener: Callable[[str, dict[str, Any]], None] | None) -> None:
+        self.event_listener = listener
+
+    def _emit(self, event: str, payload: dict[str, Any]) -> None:
+        cb = self.event_listener
+        if cb is None:
+            return
+        with contextlib.suppress(Exception):
+            cb(event, payload)
+
+    def _prune_locked(self, now: float) -> None:
+        for tok, rec in list(self.tokens.items()):
+            if rec.expires_at < now:
+                self._record_expired_locked(tok, now)
+                self.tokens.pop(tok, None)
+        for tok, until in list(self._grace_access.items()):
+            if until < now:
+                self._grace_access.pop(tok, None)
+        for rt, (_rec, until) in list(self._retired_refresh.items()):
+            if until < now:
+                self._retired_refresh.pop(rt, None)
+
+    def _record_expired_locked(self, token: str, now: float) -> None:
+        self._expired_fingerprints[_token_fingerprint(token)] = now
+        while len(self._expired_fingerprints) > MAX_EXPIRED_FINGERPRINTS:
+            oldest = next(iter(self._expired_fingerprints))
+            self._expired_fingerprints.pop(oldest, None)
+
+    def _load_store(self) -> None:
+        if self.store_path is None or not self.store_path.is_file():
+            return
+        try:
+            raw = json.loads(self.store_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001 - corrupt store must not block startup
+            self._emit("oauth/store_load_failed", {"error": str(exc)[:160]})
+            return
+        if not isinstance(raw, dict):
+            self._emit("oauth/store_load_failed", {"error": "invalid_root_type"})
+            return
+        now = time.time()
+        with self._lock:
+            raw_clients = raw.get("clients")
+            if isinstance(raw_clients, dict):
+                for cid, entry in raw_clients.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    uris = entry.get("redirect_uris")
+                    if not isinstance(uris, list) or not uris:
+                        continue
+                    self.clients[str(cid)] = OAuthClient(
+                        client_id=str(entry.get("client_id") or cid),
+                        client_secret=(
+                            str(entry["client_secret"])
+                            if entry.get("client_secret") is not None
+                            else None
+                        ),
+                        redirect_uris=[str(u) for u in uris],
+                        client_name=str(entry.get("client_name") or "MCP Client"),
+                        grant_types=[
+                            str(g)
+                            for g in (
+                                entry.get("grant_types")
+                                or ["authorization_code", "refresh_token"]
+                            )
+                        ],
+                        created_at=float(entry.get("created_at") or now),
+                    )
+            for key_name, target, require_unexpired in (
+                ("tokens", self.tokens, True),
+                ("refresh_tokens", self.refresh_tokens, False),
+            ):
+                entries = raw.get(key_name)
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    access = str(entry.get("access_token") or "")
+                    refresh = str(entry.get("refresh_token") or "")
+                    client_id = str(entry.get("client_id") or "")
+                    if not access or not refresh or client_id not in self.clients:
+                        continue
+                    expires_at = float(entry.get("expires_at") or 0.0)
+                    if require_unexpired and expires_at < now:
+                        self._record_expired_locked(access, now)
+                        continue
+                    rec = OAuthTokenRecord(
+                        access_token=access,
+                        refresh_token=refresh,
+                        client_id=client_id,
+                        scope=str(entry.get("scope") or "mcp"),
+                        expires_at=expires_at,
+                    )
+                    if key_name == "tokens":
+                        target[access] = rec
+                    else:
+                        target[refresh] = rec
+
+    def _save_store_locked(self) -> None:
+        if self.store_path is None:
+            return
+        now = time.time()
+        self._prune_locked(now)
+        while len(self.clients) > MAX_STORED_OAUTH_CLIENTS:
+            oldest_cid = next(iter(self.clients))
+            self.clients.pop(oldest_cid, None)
+        while len(self.tokens) > MAX_STORED_OAUTH_TOKENS:
+            oldest_tok = next(iter(self.tokens))
+            self.tokens.pop(oldest_tok, None)
+        while len(self.refresh_tokens) > MAX_STORED_OAUTH_TOKENS:
+            oldest_rt = next(iter(self.refresh_tokens))
+            self.refresh_tokens.pop(oldest_rt, None)
+
+        payload = {
+            "version": 1,
+            "updated_at": now,
+            "clients": {cid: asdict(c) for cid, c in self.clients.items()},
+            "tokens": [asdict(r) for r in self.tokens.values() if r.expires_at >= now],
+            "refresh_tokens": [asdict(r) for r in self.refresh_tokens.values()],
+        }
+        parent = self.store_path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent,
+                prefix=".oauth_state_",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                json.dump(payload, fh, ensure_ascii=True, separators=(",", ":"))
+                fh.flush()
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self.store_path)
+        except OSError as exc:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+            self._emit("oauth/store_save_failed", {"error": str(exc)[:160]})
 
     def ensure_worker_key(self, slot: str) -> str:
         if slot not in self.worker_keys:
@@ -95,13 +268,39 @@ class CapabilityAuth:
         if not token:
             return False
         now = time.time()
-        for stored_token, rec in list(self.tokens.items()):
-            if rec.expires_at < now:
-                self.tokens.pop(stored_token, None)
-                continue
-            if constant_time_eq(token, stored_token):
-                return True
+        with self._lock:
+            self._prune_locked(now)
+            for stored_token in self.tokens:
+                if constant_time_eq(token, stored_token):
+                    return True
+            for grace_token in self._grace_access:
+                if constant_time_eq(token, grace_token):
+                    return True
         return False
+
+    def diagnose_auth_failure(
+        self,
+        *,
+        resource_path: str = "",
+        query_token: str | None = None,
+        authorization: str | None = None,
+        has_path_key: bool = False,
+    ) -> str:
+        """Return a secret-free reason code describing why an auth check failed."""
+        _ = resource_path
+        bearer = self._extract_bearer(authorization)
+        candidate = bearer or query_token
+        if not candidate and not has_path_key:
+            return "missing"
+        if candidate and candidate.startswith("gb_at_"):
+            now = time.time()
+            fp = _token_fingerprint(candidate)
+            with self._lock:
+                self._prune_locked(now)
+                if fp in self._expired_fingerprints:
+                    return "expired_access_token"
+            return "unknown_access_token"
+        return "invalid_key"
 
     def validate_hub(
         self,
@@ -166,7 +365,13 @@ class CapabilityAuth:
             client_name=client_name,
             grant_types=list(grant_types or ["authorization_code", "refresh_token"]),
         )
-        self.clients[client.client_id] = client
+        with self._lock:
+            self.clients[client.client_id] = client
+            self._save_store_locked()
+        self._emit(
+            "oauth/register",
+            {"client_id": client.client_id, "client_name": client.client_name[:80]},
+        )
         return client
 
     def issue_auth_code(
@@ -196,7 +401,7 @@ class CapabilityAuth:
         self.auth_codes[code] = rec
         return rec
 
-    def _mint_tokens(self, client_id: str, scope: str) -> OAuthTokenRecord:
+    def _mint_tokens_locked(self, client_id: str, scope: str) -> OAuthTokenRecord:
         access = f"gb_at_{secrets.token_urlsafe(24)}"
         refresh = f"gb_rt_{secrets.token_urlsafe(24)}"
         rec = OAuthTokenRecord(
@@ -204,11 +409,16 @@ class CapabilityAuth:
             refresh_token=refresh,
             client_id=client_id,
             scope=scope,
-            expires_at=time.time() + 3600.0,
+            expires_at=time.time() + OAUTH_TOKEN_TTL_S,
         )
         self.tokens[access] = rec
         self.refresh_tokens[refresh] = rec
+        self._save_store_locked()
         return rec
+
+    def _mint_tokens(self, client_id: str, scope: str) -> OAuthTokenRecord:
+        with self._lock:
+            return self._mint_tokens_locked(client_id, scope)
 
     def exchange_code(
         self,
@@ -219,7 +429,8 @@ class CapabilityAuth:
         code_verifier: str | None = None,
         client_authenticated: bool = False,
     ) -> OAuthTokenRecord:
-        rec = self.auth_codes.pop(code, None)
+        with self._lock:
+            rec = self.auth_codes.pop(code, None)
         if rec is None or rec.expires_at < time.time():
             raise ValueError("Invalid or expired authorization code.")
         if not client_authenticated and not rec.code_challenge:
@@ -240,12 +451,57 @@ class CapabilityAuth:
                 raise ValueError("PKCE verification failed.")
         return self._mint_tokens(rec.client_id, rec.scope)
 
-    def refresh_access_token(self, refresh_token: str) -> OAuthTokenRecord:
-        old = self.refresh_tokens.pop(refresh_token, None)
-        if old is None:
+    def _refresh_with_meta(
+        self,
+        refresh_token: str,
+        *,
+        client_id: str | None = None,
+    ) -> tuple[OAuthTokenRecord, bool]:
+        if not refresh_token:
             raise ValueError("Invalid refresh_token.")
-        self.tokens.pop(old.access_token, None)
-        return self._mint_tokens(old.client_id, old.scope)
+        now = time.time()
+        with self._lock:
+            self._prune_locked(now)
+            retired = self._retired_refresh.get(refresh_token)
+            if retired is not None:
+                replacement, grace_until = retired
+                if grace_until >= now:
+                    if client_id and not constant_time_eq(replacement.client_id, client_id):
+                        raise ValueError("refresh_token client mismatch.")
+                    # Follow short grace chain if rotated again within the window.
+                    seen = 0
+                    curr = replacement
+                    while seen < 5:
+                        nxt = self._retired_refresh.get(curr.refresh_token)
+                        if nxt is None or nxt[1] < now:
+                            break
+                        curr = nxt[0]
+                        seen += 1
+                    return curr, True
+
+            old = self.refresh_tokens.get(refresh_token)
+            if old is None:
+                raise ValueError("Invalid refresh_token.")
+            if client_id and not constant_time_eq(old.client_id, client_id):
+                raise ValueError("refresh_token client mismatch.")
+
+            self.refresh_tokens.pop(refresh_token, None)
+            self.tokens.pop(old.access_token, None)
+            new_rec = self._mint_tokens_locked(old.client_id, old.scope)
+            if self.refresh_grace_s > 0:
+                grace_until = now + self.refresh_grace_s
+                self._retired_refresh[refresh_token] = (new_rec, grace_until)
+                self._grace_access[old.access_token] = grace_until
+            return new_rec, False
+
+    def refresh_access_token(
+        self,
+        refresh_token: str,
+        *,
+        client_id: str | None = None,
+    ) -> OAuthTokenRecord:
+        rec, _ = self._refresh_with_meta(refresh_token, client_id=client_id)
+        return rec
 
 
 def _is_valid_redirect_uri(uri: str) -> bool:
@@ -379,6 +635,7 @@ def create_oauth_router(auth: CapabilityAuth) -> APIRouter:
             params = {"code": code_rec.code}
             if state:
                 params["state"] = state
+            auth._emit("oauth/authorize", {"client_id": client_id, "outcome": "auto"})
             sep = "&" if "?" in redirect_uri else "?"
             return RedirectResponse(f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
 
@@ -412,6 +669,10 @@ def create_oauth_router(auth: CapabilityAuth) -> APIRouter:
     async def authorize_post(request: Request) -> RedirectResponse:
         form = await _parse_form_or_json(request)
         if not auth.auto_approve_oauth and not auth.validate_approval_key(form.get("access_key")):
+            auth._emit(
+                "oauth/authorize",
+                {"client_id": form.get("client_id", "") or None, "outcome": "denied"},
+            )
             raise HTTPException(status_code=403, detail="授权口令不正确，已拒绝授权。")
         try:
             code_rec = auth.issue_auth_code(
@@ -423,6 +684,10 @@ def create_oauth_router(auth: CapabilityAuth) -> APIRouter:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        auth._emit(
+            "oauth/authorize",
+            {"client_id": form.get("client_id", "") or None, "outcome": "approved"},
+        )
         params = {"code": code_rec.code}
         if form.get("state"):
             params["state"] = form["state"]
@@ -442,13 +707,26 @@ def create_oauth_router(auth: CapabilityAuth) -> APIRouter:
         try:
             client_id, client_secret, _ = _extract_client_credentials(request, form)
         except ValueError:
+            auth._emit(
+                "oauth/token_failed",
+                {"grant_type": grant_type, "client_id": None, "reason": "malformed_basic_auth"},
+            )
             return invalid_client
         registered = auth.clients.get(client_id)
         client_authenticated = False
         if client_secret is not None:
             if registered is None or not constant_time_eq(client_secret, registered.client_secret):
+                auth._emit(
+                    "oauth/token_failed",
+                    {
+                        "grant_type": grant_type,
+                        "client_id": client_id or None,
+                        "reason": "invalid_client",
+                    },
+                )
                 return invalid_client
             client_authenticated = True
+        replayed = False
         try:
             if grant_type == "authorization_code":
                 tok = auth.exchange_code(
@@ -458,11 +736,37 @@ def create_oauth_router(auth: CapabilityAuth) -> APIRouter:
                     code_verifier=form.get("code_verifier") or None,
                     client_authenticated=client_authenticated,
                 )
+                auth._emit(
+                    "oauth/token_issued",
+                    {
+                        "grant_type": grant_type,
+                        "client_id": tok.client_id,
+                        "expires_in": int(OAUTH_TOKEN_TTL_S),
+                    },
+                )
             elif grant_type == "refresh_token":
-                tok = auth.refresh_access_token(form.get("refresh_token", ""))
+                tok, replayed = auth._refresh_with_meta(
+                    form.get("refresh_token", ""),
+                    client_id=client_id or None,
+                )
+                auth._emit(
+                    "oauth/token_refreshed",
+                    {
+                        "client_id": tok.client_id,
+                        "replayed_within_grace": replayed,
+                    },
+                )
             else:
                 raise ValueError(f"Unsupported grant_type: {grant_type!r}")
         except ValueError as exc:
+            auth._emit(
+                "oauth/token_failed",
+                {
+                    "grant_type": grant_type,
+                    "client_id": client_id or None,
+                    "reason": str(exc)[:120],
+                },
+            )
             return JSONResponse(
                 {"error": "invalid_grant", "error_description": str(exc)},
                 status_code=400,
@@ -471,7 +775,9 @@ def create_oauth_router(auth: CapabilityAuth) -> APIRouter:
             {
                 "access_token": tok.access_token,
                 "token_type": "Bearer",
-                "expires_in": 3600,
+                "expires_in": max(1, int(tok.expires_at - time.time()))
+                if replayed
+                else int(OAUTH_TOKEN_TTL_S),
                 "refresh_token": tok.refresh_token,
                 "scope": tok.scope,
             }

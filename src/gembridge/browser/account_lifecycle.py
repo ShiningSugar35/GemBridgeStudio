@@ -1,4 +1,4 @@
-"""Runtime-only pause/resume lifecycle with concise Agent handoff notifications."""
+"""Persisted pause/resume lifecycle with concise Agent handoff notifications."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ async def pause_account(
     if slot.paused:
         return {"found": True, "paused": True, "paused_tasks": [], "notified_tabs": 0}
     slot.paused = True
+    if getattr(slot, "config", None) is not None:
+        slot.config.paused = True
     paused_tasks = hub.task_store.pause_running_for_account(account_id, notice)
     notified = 0
     if slot.cdp_client is not None and slot.tabs:
@@ -52,6 +54,8 @@ async def resume_account(
     if not slot.paused:
         return {"found": True, "paused": False, "resumed_tasks": [], "notified_tabs": 0}
     slot.paused = False
+    if getattr(slot, "config", None) is not None:
+        slot.config.paused = False
     notified = 0
     browser_ready = slot.cdp_client is not None and bool(slot.tabs)
     if browser_ready:

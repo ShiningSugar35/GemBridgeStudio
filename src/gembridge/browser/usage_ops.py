@@ -306,7 +306,7 @@ async def refresh_due_usage(
     for aid, slot in list(pool.slots.items()):
         if busy_accounts and aid in busy_accounts:
             continue
-        if slot.cdp_client is None or slot.hibernated:
+        if slot.paused or slot.cdp_client is None or slot.hibernated:
             continue
         if not force and (now - slot.last_usage_check) < interval_s:
             continue
@@ -319,11 +319,17 @@ async def refresh_all_usage(
     pool: MultiAccountWorkerPool,
     *,
     wake_if_hibernated: bool = True,
+    skip_paused: bool = True,
 ) -> dict[str, dict[str, Any]]:
-    """Refresh every configured account (used when user opens the account list)."""
+    """Refresh configured accounts (skipping paused slots by default so they stay asleep)."""
     ids = list(pool.slots.keys())
     results: dict[str, dict[str, Any]] = {}
     for aid in ids:
+        slot = pool.slots.get(aid)
+        if slot is None:
+            continue
+        if skip_paused and slot.paused:
+            continue
         snap = await refresh_usage(pool, aid, wake_if_hibernated=wake_if_hibernated)
         results[aid] = snap.to_dict()
     return results
