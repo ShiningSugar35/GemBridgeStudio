@@ -204,6 +204,9 @@ async def list_cdp_http_targets(
 CommandHandler = Callable[[str, dict[str, Any] | None], Awaitable[dict[str, Any]]]
 
 
+DEFAULT_CDP_COMMAND_TIMEOUT_S = 30.0
+
+
 class CDPClient:
     """Minimal async CDP client over websockets with flattened Page Session routing."""
 
@@ -270,6 +273,7 @@ class CDPClient:
         params: dict[str, Any] | None = None,
         *,
         session_id: str | None = None,
+        timeout_s: float | None = DEFAULT_CDP_COMMAND_TIMEOUT_S,
     ) -> dict[str, Any]:
         if self._handler is not None:
             try:
@@ -290,7 +294,9 @@ class CDPClient:
                 payload["params"] = params
             if session_id:
                 payload["sessionId"] = session_id
-            try:
+
+            async def _roundtrip() -> dict[str, Any]:
+                assert self._ws is not None
                 await self._ws.send(json.dumps(payload, ensure_ascii=True))
                 while True:
                     raw = await self._ws.recv()
@@ -304,8 +310,16 @@ class CDPClient:
                                 self.evict_session(session_id or self._default_session_id)
                             raise RuntimeError(f"CDP error for {method}: {err_obj}")
                         return dict(msg.get("result") or {})
+
+            try:
+                if timeout_s is not None and timeout_s > 0:
+                    return await asyncio.wait_for(_roundtrip(), timeout=timeout_s)
+                return await _roundtrip()
             except RuntimeError:
                 raise
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                self._reset_dead_transport()
+                raise TimeoutError(f"CDP command timed out after {timeout_s}s: {method}") from exc
             except Exception:
                 self._reset_dead_transport()
                 raise

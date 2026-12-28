@@ -216,13 +216,19 @@ class BackgroundMissionScheduler:
             )
             if has_reserve and not has_valid_snap:
                 with contextlib.suppress(Exception):
-                    await refresh_usage(self.worker_pool, aid, wake_if_hibernated=True)
+                    await asyncio.wait_for(
+                        refresh_usage(self.worker_pool, aid, wake_if_hibernated=True),
+                        timeout=40.0,
+                    )
             elif due_by_age and cooldown_ok and (has_reserve or not slot.hibernated):
                 with contextlib.suppress(Exception):
-                    await refresh_usage(
-                        self.worker_pool,
-                        aid,
-                        wake_if_hibernated=has_reserve,
+                    await asyncio.wait_for(
+                        refresh_usage(
+                            self.worker_pool,
+                            aid,
+                            wake_if_hibernated=has_reserve,
+                        ),
+                        timeout=40.0,
                     )
 
     async def dispatch_pending(self) -> list[dict[str, Any]]:
@@ -447,7 +453,11 @@ class BackgroundMissionScheduler:
             # Pure server monotonic-clock handshake timeout & invalid_client isolation
             # (Executes BEFORE checking CDP liveness so dead CDP never strands slots!)
             if in_handshake and last_tool_at is None:
-                inv_at = getattr(self.hub.auth, "last_invalid_client_at", None)
+                # Only isolate early on invalid_client when explicitly attributed to this account;
+                # unattributed /token errors (e.g. a stale connector on a paused account) must never
+                # poison healthy accounts or falsely set needs_human=True.
+                inv_lookup = getattr(self.hub.auth, "invalid_client_at_for_account", None)
+                inv_at = inv_lookup(account_id) if callable(inv_lookup) else None
                 oauth_blackhole = (
                     inv_at is not None
                     and float(inv_at) >= (disp_at - 2.0)

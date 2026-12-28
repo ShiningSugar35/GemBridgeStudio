@@ -422,14 +422,27 @@ async def test_m1_scheduler_monotonic_handshake_timeout_and_oauth_invalid_client
     hub.task_store.mark_dispatched(rec.task_id, account_id="acct-1", status="dispatched")
     s1.cdp_client = None
     s1.hibernated = True
+    # Unattributed global invalid_client (e.g. a stale connector on another account)
+    # must NOT prematurely isolate acct-1 or flip needs_human=True at 46s.
+    hub.auth.record_invalid_client("gb_stale_other")
     hub.auth.last_invalid_client_at = t0 + 5.0
+    await sched.supervise_missions(now=t0 + 46.0)
+    cap_still_active = hub.task_store.get_task(rec.task_id)
+    assert cap_still_active is not None
+    assert cap_still_active.status == "dispatched"
+    assert s1.needs_human is False
 
+    # Attributed invalid_client specifically tied to acct-1 isolates ONLY acct-1 at 46s.
+    hub.auth.record_invalid_client("gb_acct1_bad", account_id="acct-1")
+    hub.auth._invalid_client_at_by_account["acct-1"] = t0 + 5.0
     await sched.supervise_missions(now=t0 + 46.0)
     cap_requeued = hub.task_store.get_task(rec.task_id)
     assert cap_requeued is not None
     assert cap_requeued.status == "pending"
     assert cap_requeued.account_id is None
     assert "acct-1" in (cap_requeued.metadata.get("excluded_accounts") or "")
+    assert s1.needs_human is True
+    assert pool.slots["acct-2"].needs_human is False
 
     sched._dispatched_tasks.add(rec.task_id)
     sched._task_dispatched_at[rec.task_id] = t0 + 50.0
