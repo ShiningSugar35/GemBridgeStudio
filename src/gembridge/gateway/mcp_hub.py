@@ -17,7 +17,12 @@ from gembridge import __version__
 from gembridge.backends.base import ExecutionBackend
 from gembridge.core.models import IN_FLIGHT_TASK_STATUSES, utc_now_iso
 from gembridge.core.security import SecurityError, redact_secrets
-from gembridge.gateway.auth import CapabilityAuth, create_oauth_router, issuer_from_request
+from gembridge.gateway.auth import (
+    DEFAULT_OAUTH_STORE_FILENAME,
+    CapabilityAuth,
+    create_oauth_router,
+    issuer_from_request,
+)
 from gembridge.gateway.catalog import ToolScope, list_tools_for_scope
 from gembridge.gateway.guard import request_is_loopback
 from gembridge.gateway.tools import (
@@ -178,7 +183,11 @@ class GemBridgeHub:
     ) -> None:
         self.backends = backends
         self.default_backend_id = default_backend_id
-        self.auth = auth or CapabilityAuth()
+        self.auth = auth or CapabilityAuth(
+            store_path=(state_dir / DEFAULT_OAUTH_STORE_FILENAME)
+            if state_dir is not None
+            else None
+        )
         self.task_store = task_store or TaskRuntimeStore(state_dir=state_dir)
         self.dispatcher = ToolDispatcher(
             backends,
@@ -198,6 +207,8 @@ class GemBridgeHub:
             )
         )
         self.task_store.add_state_listener(self.record_event)
+        if self.auth.event_listener is None:
+            self.auth.set_event_listener(self.record_event)
 
     def record_event(self, event: str, payload: dict[str, Any]) -> None:
         if self.flight is not None:
@@ -410,8 +421,32 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
     app.state.shutdown_event = None
     app.include_router(create_oauth_router(hub.auth))
 
-    def _unauthorized(request: Request, resource_path: str) -> HTTPException:
+    def _unauthorized(
+        request: Request,
+        resource_path: str,
+        *,
+        has_path_key: bool = False,
+    ) -> HTTPException:
         """401 carrying the RFC 9728 discovery header so OAuth clients can start DCR."""
+        auth_header = request.headers.get("authorization")
+        reason = hub.auth.diagnose_auth_failure(
+            resource_path=resource_path,
+            query_token=request.query_params.get("token"),
+            authorization=auth_header,
+            has_path_key=has_path_key,
+        )
+        hub.record_event(
+            "auth/401",
+            {
+                "resource": resource_path,
+                "method": request.method,
+                "reason": reason,
+                "has_bearer": bool(
+                    auth_header and auth_header.strip().lower().startswith("bearer ")
+                ),
+                "user_agent": (request.headers.get("user-agent") or "")[:80],
+            },
+        )
         meta = (
             f"{issuer_from_request(request)}/.well-known/oauth-protected-resource{resource_path}"
         )
@@ -520,7 +555,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             authorization=request.headers.get("authorization"),
         )
         if not ok:
-            raise _unauthorized(request, "/mcp/hub")
+            raise _unauthorized(request, "/mcp/hub", has_path_key=bool(path_key))
         return await _dispatch_mcp(request, scope="hub", profile=request.query_params.get("profile"))
 
     @app.delete("/mcp/hub/{path_key}")
@@ -532,7 +567,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             authorization=request.headers.get("authorization"),
         )
         if not ok:
-            raise _unauthorized(request, "/mcp/hub")
+            raise _unauthorized(request, "/mcp/hub", has_path_key=bool(path_key))
         return Response(status_code=204)
 
     @app.post("/mcp/worker-{slot}/{path_key}")
@@ -549,7 +584,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             authorization=request.headers.get("authorization"),
         )
         if not ok:
-            raise _unauthorized(request, f"/mcp/worker-{slot}")
+            raise _unauthorized(request, f"/mcp/worker-{slot}", has_path_key=bool(path_key))
         return await _dispatch_mcp(
             request, scope="worker", worker_slot=slot, profile=request.query_params.get("profile")
         )
@@ -568,7 +603,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             authorization=request.headers.get("authorization"),
         )
         if not ok:
-            raise _unauthorized(request, f"/mcp/worker-{slot}")
+            raise _unauthorized(request, f"/mcp/worker-{slot}", has_path_key=bool(path_key))
         return Response(status_code=204)
 
     @app.post("/mcp/{path_key}")
@@ -580,7 +615,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             authorization=request.headers.get("authorization"),
         )
         if not ok:
-            raise _unauthorized(request, "/mcp")
+            raise _unauthorized(request, "/mcp", has_path_key=bool(path_key))
         return await _dispatch_mcp(
             request,
             scope="hub",
@@ -597,7 +632,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             authorization=request.headers.get("authorization"),
         )
         if not ok:
-            raise _unauthorized(request, "/mcp")
+            raise _unauthorized(request, "/mcp", has_path_key=bool(path_key))
         return Response(status_code=204)
 
     @app.get("/mcp/{path_key}")
@@ -609,7 +644,7 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             authorization=request.headers.get("authorization"),
         )
         if not ok:
-            raise _unauthorized(request, "/mcp")
+            raise _unauthorized(request, "/mcp", has_path_key=bool(path_key))
         return Response(status_code=405, headers={"Allow": "POST, DELETE"})
 
     @app.post("/api/tasks/wait")

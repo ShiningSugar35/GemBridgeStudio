@@ -264,6 +264,7 @@ class AccountSlotConfig(BaseModel):
     model_mode: ModelSelectionMode = "auto"
     custom_model_label: str | None = None
     enabled: bool = True
+    paused: bool = False
     needs_human: bool = False
     reserve_percent: int = Field(default=0, ge=0, le=99)
     current_reserve_percent: int = Field(default=0, ge=0, le=99)

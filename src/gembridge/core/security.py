@@ -141,6 +141,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
     (re.compile(r"\b[1-3][a-zA-Z0-9]{24,}_[a-zA-Z0-9]{16,}\b"), "[REDACTED_NGROK_TOKEN]"),
+    (re.compile(r"\bgb_(?:at|rt)_[A-Za-z0-9_-]{16,}\b"), "[REDACTED_GB_OAUTH_TOKEN]"),
     (re.compile(r"(?i)(authorization\s*:\s*bearer\s+)([^\s\"']+)"), r"\1[REDACTED]"),
     (
         re.compile(r"(?i)(https?://[^/\s:@]+:)([^@\s/]+)(@)"),

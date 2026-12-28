@@ -324,7 +324,12 @@ class MultiAccountWorkerPool:
             profile_dir.mkdir(parents=True, exist_ok=True)
         else:
             profile_dir = self.resolver.profile_dir_for_account(config.account_id)
-        slot = WorkerSlotState(config=config, cdp_port=port, profile_dir=profile_dir)
+        slot = WorkerSlotState(
+            config=config,
+            cdp_port=port,
+            profile_dir=profile_dir,
+            paused=bool(config.paused),
+        )
         self.slots[config.account_id] = slot
         return slot
 
