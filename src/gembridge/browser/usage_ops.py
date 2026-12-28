@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import time
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 USAGE_REFRESH_INTERVAL_S = 900.0
 USAGE_STALE_MAX_S = 1800.0
+USAGE_REFRESH_TIMEOUT_S = 35.0
 
 
 def slot_reserve_limits(slot: WorkerSlotState) -> tuple[int, int]:
@@ -284,6 +286,7 @@ async def refresh_usage(
     account_id: str,
     *,
     wake_if_hibernated: bool = False,
+    timeout_s: float = USAGE_REFRESH_TIMEOUT_S,
 ) -> UsageSnapshot:
     """Refresh one account's usage silently via background /usage target + live CDP heal."""
     slot = pool.slots.get(account_id)
@@ -301,12 +304,22 @@ async def refresh_usage(
             await pool.ensure_started(account_id, visible=False)
             started_tmp = True
 
+        async def _bounded_fetch() -> dict[str, Any] | UsageSnapshot:
+            if timeout_s > 0:
+                try:
+                    return await asyncio.wait_for(
+                        _fetch_slot_usage_once(pool, slot), timeout=timeout_s
+                    )
+                except (TimeoutError, asyncio.TimeoutError) as exc:
+                    raise TimeoutError(f"usage refresh timed out after {timeout_s:g}s") from exc
+            return await _fetch_slot_usage_once(pool, slot)
+
         raw_or_snap: dict[str, Any] | UsageSnapshot
         try:
-            raw_or_snap = await _fetch_slot_usage_once(pool, slot)
+            raw_or_snap = await _bounded_fetch()
         except Exception:
             if not slot.hibernated and callable(ensure_live) and await ensure_live(slot) is not None:
-                raw_or_snap = await _fetch_slot_usage_once(pool, slot)
+                raw_or_snap = await _bounded_fetch()
             else:
                 raise
 

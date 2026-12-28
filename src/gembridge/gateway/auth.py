@@ -109,6 +109,7 @@ class CapabilityAuth:
         self.last_invalid_client_at: float | None = None
         self.last_invalid_client_id: str | None = None
         self.invalid_client_count: int = 0
+        self._invalid_client_at_by_account: dict[str, float] = {}
         self._load_store()
 
     def attach_store_path(self, store_path: Path) -> None:
@@ -121,11 +122,24 @@ class CapabilityAuth:
             if self.clients or self.refresh_tokens:
                 self._save_store_locked()
 
-    def record_invalid_client(self, client_id: str | None = None) -> None:
+    def record_invalid_client(
+        self,
+        client_id: str | None = None,
+        *,
+        account_id: str | None = None,
+    ) -> None:
+        now_mono = time.monotonic()
         with self._lock:
-            self.last_invalid_client_at = time.monotonic()
+            self.last_invalid_client_at = now_mono
             self.last_invalid_client_id = client_id
             self.invalid_client_count += 1
+            if account_id:
+                self._invalid_client_at_by_account[account_id] = now_mono
+
+    def invalid_client_at_for_account(self, account_id: str) -> float | None:
+        """Return monotonic timestamp of an invalid_client attributed specifically to account_id."""
+        with self._lock:
+            return self._invalid_client_at_by_account.get(account_id)
 
     def set_event_listener(self, listener: Callable[[str, dict[str, Any]], None] | None) -> None:
         self.event_listener = listener
