@@ -213,18 +213,21 @@ async def test_refresh_grace_window_and_client_mismatch(tmp_path: Path) -> None:
         )
         assert r1.status_code == 200
         access2, refresh2 = r1.json()["access_token"], r1.json()["refresh_token"]
+        # Confidential clients reuse a stable refresh_token (RFC 6749 §6).
+        assert refresh2 == refresh1
 
-        # Concurrent retry with the just-rotated refresh token succeeds idempotently within grace.
-        r1_retry = await client.post(
+        # Delayed retry from another backend instance still works even after grace expires.
+        auth._grace_access[access1] = time.time() - 1.0
+        r1_delayed = await client.post(
             "/token",
             data={"grant_type": "refresh_token", "refresh_token": refresh1},
             headers={"Authorization": f"Basic {basic1}", **PUBLIC_HEADERS},
         )
-        assert r1_retry.status_code == 200
-        assert r1_retry.json()["access_token"] == access2
-        assert r1_retry.json()["refresh_token"] == refresh2
+        assert r1_delayed.status_code == 200
+        access3 = r1_delayed.json()["access_token"]
+        assert r1_delayed.json()["refresh_token"] == refresh1
 
-        # Wrong client cannot replay another client's refresh token.
+        # Wrong client cannot use another client's refresh token.
         mismatch = await client.post(
             "/token",
             data={"grant_type": "refresh_token", "refresh_token": refresh1},
@@ -232,36 +235,86 @@ async def test_refresh_grace_window_and_client_mismatch(tmp_path: Path) -> None:
         )
         assert mismatch.status_code == 400
 
-        # In-flight requests using the previous access token still work during the grace window.
-        grace_ok = await client.post(
-            "/mcp",
-            json=_rpc("tools/list"),
-            headers={"Authorization": f"Bearer {access1}", **PUBLIC_HEADERS},
-        )
-        assert grace_ok.status_code == 200
-
-        # After the grace window expires, both old refresh_token and old access_token are rejected.
-        auth._retired_refresh[refresh1] = (auth._retired_refresh[refresh1][0], time.time() - 1.0)
-        auth._grace_access[access1] = time.time() - 1.0
-
-        r1_expired = await client.post(
-            "/token",
-            data={"grant_type": "refresh_token", "refresh_token": refresh1},
-            headers={"Authorization": f"Basic {basic1}", **PUBLIC_HEADERS},
-        )
-        assert r1_expired.status_code == 400
+        # Expired grace access token is rejected while latest token works.
         old_access_rejected = await client.post(
             "/mcp",
             json=_rpc("tools/list"),
             headers={"Authorization": f"Bearer {access1}", **PUBLIC_HEADERS},
         )
         assert old_access_rejected.status_code == 401
-        new_access_still_ok = await client.post(
+        # Most recent grace access token (access2) remains valid during grace window.
+        grace_ok = await client.post(
             "/mcp",
             json=_rpc("tools/list"),
             headers={"Authorization": f"Bearer {access2}", **PUBLIC_HEADERS},
         )
+        assert grace_ok.status_code == 200
+        new_access_still_ok = await client.post(
+            "/mcp",
+            json=_rpc("tools/list"),
+            headers={"Authorization": f"Bearer {access3}", **PUBLIC_HEADERS},
+        )
         assert new_access_still_ok.status_code == 200
+
+        # Unauthenticated (public) client refresh still rotates with grace replay protection.
+        pub_reg = (
+            await client.post(
+                "/register",
+                json={"client_name": "Pub", "redirect_uris": ["https://gemini.google.com/oauth/callback"]},
+                headers=PUBLIC_HEADERS,
+            )
+        ).json()
+        pub_cid = pub_reg["client_id"]
+        verifier, challenge = _pkce_pair()
+        pub_auth = await client.post(
+            "/authorize",
+            data={
+                "client_id": pub_cid,
+                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "state": "p1",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "access_key": hub_key,
+            },
+            headers=PUBLIC_HEADERS,
+            follow_redirects=False,
+        )
+        pub_code = parse_qs(urlparse(pub_auth.headers["location"]).query)["code"][0]
+        pub_tok = (
+            await client.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": pub_code,
+                    "client_id": pub_cid,
+                    "redirect_uri": "https://gemini.google.com/oauth/callback",
+                    "code_verifier": verifier,
+                },
+                headers=PUBLIC_HEADERS,
+            )
+        ).json()
+        pub_rt1 = pub_tok["refresh_token"]
+        pub_r1 = await client.post(
+            "/token",
+            data={"grant_type": "refresh_token", "client_id": pub_cid, "refresh_token": pub_rt1},
+            headers=PUBLIC_HEADERS,
+        )
+        assert pub_r1.status_code == 200
+        pub_rt2 = pub_r1.json()["refresh_token"]
+        assert pub_rt2 != pub_rt1
+        pub_replay = await client.post(
+            "/token",
+            data={"grant_type": "refresh_token", "client_id": pub_cid, "refresh_token": pub_rt1},
+            headers=PUBLIC_HEADERS,
+        )
+        assert pub_replay.status_code == 200 and pub_replay.json()["refresh_token"] == pub_rt2
+        auth._retired_refresh[pub_rt1] = (auth._retired_refresh[pub_rt1][0], time.time() - 1.0)
+        pub_expired = await client.post(
+            "/token",
+            data={"grant_type": "refresh_token", "client_id": pub_cid, "refresh_token": pub_rt1},
+            headers=PUBLIC_HEADERS,
+        )
+        assert pub_expired.status_code == 400
 
     log_text = (state_dir / "logs" / "flight.jsonl").read_text(encoding="utf-8")
     events = [json.loads(line) for line in log_text.splitlines() if line.strip()]
