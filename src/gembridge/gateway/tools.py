@@ -64,6 +64,8 @@ WORKER_EXECUTION_HINT = (
 
 
 def _atomic_json_write(path: Path, payload: Any) -> None:
+    from gembridge.runtime import replace_file_with_retry
+
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".gb_run_", dir=str(path.parent))
@@ -72,7 +74,7 @@ def _atomic_json_write(path: Path, payload: Any) -> None:
             fh.write(raw)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        replace_file_with_retry(tmp_name, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
@@ -309,7 +311,7 @@ class TaskRuntimeStore:
 
         for cap in list(self._tasks.values()):
             if cap.status in ("running", "dispatched", "handoff_pending"):
-                self.solidify_handoff_baton(cap.task_id)
+                self.solidify_handoff_baton(cap.task_id, persist=False)
                 cap.status = "pending"
                 cap.account_id = None
                 cap.metadata["resumed_after_restart"] = "true"
@@ -318,7 +320,7 @@ class TaskRuntimeStore:
             elif cap.status == "pending":
                 ledger = self._ledgers.get(cap.task_id)
                 if (ledger is not None and ledger.changed_files()) or cap.metadata.get("handoff_note"):
-                    self.solidify_handoff_baton(cap.task_id)
+                    self.solidify_handoff_baton(cap.task_id, persist=False)
                     cap.status = "pending"
                     cap.metadata["resumed_after_restart"] = "true"
                     self._persist_task(cap)
@@ -615,7 +617,11 @@ class TaskRuntimeStore:
         return cap
 
     def solidify_handoff_baton(
-        self, task_id: str, *, max_bytes: int = HANDOFF_BATON_MAX_BYTES
+        self,
+        task_id: str,
+        *,
+        max_bytes: int = HANDOFF_BATON_MAX_BYTES,
+        persist: bool = True,
     ) -> dict[str, Any]:
         """Freeze GroundTruthLedger progress + last command + handoff_note (<=2 KB) for fresh-tab relay."""
         limit = max(512, min(HANDOFF_BATON_MAX_BYTES, int(max_bytes)))
@@ -673,12 +679,14 @@ class TaskRuntimeStore:
                 cap.updated_at = utc_now_iso()
                 account_id = cap.account_id
                 project_id = cap.project_id
-                self._persist_task(cap)
+                if persist:
+                    self._persist_task(cap)
             for rec in self._missions.values():
                 if rec.task_id == task_id and rec.status in IN_FLIGHT_TASK_STATUSES:
                     rec.status = "handoff_pending"
                     rec.updated_at = utc_now_iso()
-                    self._persist_mission(rec)
+                    if persist:
+                        self._persist_mission(rec)
             self.unbind_task_sessions(task_id)
 
         self._emit_state_event(

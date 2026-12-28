@@ -94,6 +94,8 @@ class WorkerSlotState:
     last_active_at: float = field(default_factory=time.monotonic)
     hibernated: bool = True
     needs_human: bool = False
+    needs_human_reason: str | None = None
+    consecutive_unclaimed_handshakes: int = 0
     visible: bool = False
     paused: bool = False
     usage: UsageSnapshot | None = None
@@ -1431,6 +1433,16 @@ class RalphLoopSupervisor:
                 return rec
 
             # Second unclaimed timeout -> fail fast, close faulty tab, and wake wait_for_tasks!
+            if self.worker_pool is not None and eff_account:
+                f_slot = self.worker_pool.slots.get(eff_account)
+                if f_slot is not None:
+                    f_slot.consecutive_unclaimed_handshakes += 1
+                    if f_slot.consecutive_unclaimed_handshakes >= 2:
+                        f_slot.needs_human = True
+                        f_slot.needs_human_reason = (
+                            "GemBridge 连接器连续未响应（get_pending_task 未被调用），"
+                            "请点击『连接器授权』检查该账号的 Gemini 已关联应用。"
+                        )
             self.task_store.complete_task(
                 rec.task_id,
                 status="failed",

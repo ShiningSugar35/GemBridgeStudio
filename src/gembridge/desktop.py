@@ -7,12 +7,13 @@ import contextlib
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from gembridge import runtime
+from gembridge import paths, runtime
 from gembridge.cli import (
     _bootstrap_runtime,
     _default_state_dir,
@@ -182,11 +183,125 @@ class DesktopJSBridge:
         )
 
 
-def _run_webview_only(url: str, *, title: str = APP_TITLE) -> int:
-    """Open the native desktop shell pointing at an already-running headless GemBridge."""
+def _run_webview_only(
+    url: str,
+    *,
+    title: str = APP_TITLE,
+    use_tray: bool = True,
+    minimized: bool = False,
+    remote_pid: int | None = None,
+    state_dir: Path | None = None,
+) -> int:
+    """Open the native desktop shell + system tray pointing at an already-running headless GemBridge."""
     import webview
 
+    sdir = state_dir or _default_state_dir()
+    base_url = url.rstrip("/")
     bridge = DesktopJSBridge()
+    state = {"quitting": False, "visible_cache": False}
+    win_holder: dict[str, Any] = {"window": None, "tray": None}
+
+    def _local_api(method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        try:
+            with httpx.Client(timeout=4.0, trust_env=False) as client:
+                if method == "GET":
+                    resp = client.get(f"{base_url}{path}")
+                else:
+                    resp = client.post(f"{base_url}{path}", json=payload or {})
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else {}
+        except (httpx.HTTPError, ValueError):
+            return None
+        return None
+
+    def show_window() -> None:
+        w = win_holder["window"]
+        if w is None:
+            return
+
+        def _restore() -> None:
+            with contextlib.suppress(Exception):
+                w.show()
+                w.restore()
+            _focus_window_win32()
+
+        threading.Thread(target=_restore, daemon=True, name="gembridge-attached-show").start()
+
+    def _close_shell() -> None:
+        if state["quitting"]:
+            return
+        state["quitting"] = True
+        tray_obj = win_holder["tray"]
+        if tray_obj is not None:
+            with contextlib.suppress(Exception):
+                tray_obj.stop()
+        w = win_holder["window"]
+        if w is not None:
+            with contextlib.suppress(Exception):
+                w.destroy()
+
+    def _quit_remote_and_shell() -> None:
+        if state["quitting"]:
+            return
+        _local_api("POST", "/api/system/shutdown")
+        _close_shell()
+
+    def _restart_into_unified_desktop() -> None:
+        if state["quitting"]:
+            return
+        # Upgrade attached+headless split into a unified single-process desktop+tray instance.
+        wait_pid = remote_pid
+        if wait_pid is None:
+            inst = runtime.read_instance(sdir)
+            wait_pid = inst.pid if inst is not None else None
+        if wait_pid is not None:
+            with contextlib.suppress(OSError):
+                runtime.spawn_detached(
+                    runtime.desktop_argv(tray=use_tray, wait_for_exit=wait_pid),
+                    log_path=sdir / "logs" / "gembridge.log",
+                    cwd=paths.project_root(),
+                )
+                _local_api("POST", "/api/system/shutdown")
+                _close_shell()
+                return
+        _local_api("POST", "/api/system/restart", {"open_browser": False})
+        _close_shell()
+
+    def _is_bg_visible() -> bool:
+        ov = _local_api("GET", "/api/overview")
+        if isinstance(ov, dict) and "background_visible" in ov:
+            state["visible_cache"] = bool(ov["background_visible"])
+        return bool(state["visible_cache"])
+
+    def _toggle_bg_visible() -> bool:
+        target = not _is_bg_visible()
+        res = _local_api("POST", "/api/accounts/visibility", {"visible": target})
+        if isinstance(res, dict) and "visible" in res:
+            state["visible_cache"] = bool(res["visible"])
+        else:
+            state["visible_cache"] = target
+        return bool(state["visible_cache"])
+
+    enable_tray = bool(use_tray and sys.platform == "win32")
+    tray: GemBridgeTray | None = None
+    if enable_tray:
+        tray = GemBridgeTray(
+            TrayActions(
+                console_url=f"{base_url}/",
+                open_console=show_window,
+                toggle_visibility=_toggle_bg_visible,
+                is_background_visible=_is_bg_visible,
+                graceful_quit=_quit_remote_and_shell,
+                restart=_restart_into_unified_desktop,
+            )
+        )
+        win_holder["tray"] = tray
+        if tray.is_supported():
+            threading.Thread(
+                target=tray.run_blocking, daemon=True, name="gembridge-attached-tray"
+            ).start()
+
     win = webview.create_window(
         title,
         url,
@@ -196,10 +311,38 @@ def _run_webview_only(url: str, *, title: str = APP_TITLE) -> int:
         min_size=(840, 560),
         frameless=True,
         easy_drag=False,
+        hidden=bool(minimized),
         background_color="#f4f6f9",
     )
     bridge.attach(win)
+    win_holder["window"] = win
+
+    def _on_closing() -> bool:
+        if state["quitting"] or not (enable_tray and tray is not None and tray.is_supported()):
+            _close_shell()
+            return True
+        win.hide()
+        return False
+
+    win.events.closing += _on_closing
+
+    def _watch_remote() -> None:
+        failures = 0
+        while not state["quitting"]:
+            time.sleep(3.0)
+            if state["quitting"]:
+                return
+            if _local_api("GET", "/health") is None:
+                failures += 1
+                if failures >= 3:
+                    _close_shell()
+                    return
+            else:
+                failures = 0
+
+    threading.Thread(target=_watch_remote, daemon=True, name="gembridge-attached-watch").start()
     webview.start(icon=str(ICON_PATH) if ICON_PATH.is_file() else None)
+    _close_shell()
     return 0
 
 
@@ -209,6 +352,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--host", help="Bind host override.")
     parser.add_argument("--port", type=int, help="Bind port override.")
     parser.add_argument("--no-tray", action="store_true", help="Disable system tray icon.")
+    parser.add_argument(
+        "--minimized",
+        action="store_true",
+        help="Start hidden in the system tray without opening a foreground window.",
+    )
     parser.add_argument("--wait-for-exit", type=int, help=argparse.SUPPRESS)
     return parser
 
@@ -239,14 +387,20 @@ def main(argv: list[str] | None = None) -> int:
     _cfg0, host, port = _effective_endpoint(state_dir, cli_port=args.port, cli_host=args.host)
 
     if args.wait_for_exit:
-        runtime.wait_until(lambda: not runtime.pid_alive(args.wait_for_exit), 30.0)
+        runtime.wait_until(lambda: not runtime.pid_alive(args.wait_for_exit), 45.0)
         runtime.wait_until(lambda: not runtime.port_in_use(host, port), 20.0)
 
     existing = runtime.find_running_instance(state_dir, host, port)
     if existing is not None:
         if _try_show_existing(existing):
             return 0
-        return _run_webview_only(existing.url)
+        return _run_webview_only(
+            existing.url,
+            use_tray=not args.no_tray,
+            minimized=bool(args.minimized),
+            remote_pid=existing.pid,
+            state_dir=state_dir,
+        )
 
     if runtime.port_in_use(host, port):
         _show_error_dialog(
@@ -283,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
             return
 
         def _restore() -> None:
+            control.minimized = False
             with contextlib.suppress(Exception):
                 w.show()
                 w.restore()
@@ -327,6 +482,8 @@ def main(argv: list[str] | None = None) -> int:
         tray=not args.no_tray,
         host_arg=args.host,
         desktop=True,
+        minimized=bool(args.minimized),
+        enable_exit_watchdog=True,
         on_show=show_window,
         on_shutdown=shutdown_all,
     )
@@ -375,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
             min_size=(840, 560),
             frameless=True,
             easy_drag=False,
+            hidden=bool(args.minimized and use_tray and tray is not None and tray.is_supported()),
             background_color="#f4f6f9",
         )
         bridge.attach(window)

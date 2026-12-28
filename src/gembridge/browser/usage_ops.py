@@ -273,9 +273,12 @@ async def _fetch_slot_usage_once(pool: MultiAccountWorkerPool, slot: WorkerSlotS
         detected_email = await slot.cdp_client.detect_signed_in_email(session_id=page_sid)
         if detected_email:
             slot.config.email = detected_email
-            slot.needs_human = False
+            if getattr(slot, "consecutive_unclaimed_handshakes", 0) < 2:
+                slot.needs_human = False
+                slot.needs_human_reason = None
         elif await slot.cdp_client.check_needs_human_auth(session_id=page_sid):
             slot.needs_human = True
+            slot.needs_human_reason = "该账号需要重新登录或完成 Google 安全验证。"
             return UsageSnapshot(**_previous_fields(slot.usage), ok=False, error="login required")
         raw = await slot.cdp_client.fetch_usage_limits(session_id=page_sid)
     return raw if isinstance(raw, dict) else {"ok": False, "reason": "invalid_result"}
@@ -333,13 +336,16 @@ async def refresh_usage(
             if snap.ok:
                 slot.usage = snap
                 slot.config.usage = snap.to_dict()
-                slot.needs_human = False
+                if getattr(slot, "consecutive_unclaimed_handshakes", 0) < 2:
+                    slot.needs_human = False
+                    slot.needs_human_reason = None
                 return snap
             slot.usage = UsageSnapshot(**_previous_fields(previous), ok=False, error=snap.error)
             return slot.usage
         reason = str(raw.get("reason") or "usage page unavailable")
         if reason == "login_required":
             slot.needs_human = True
+            slot.needs_human_reason = "该账号需要重新登录或完成 Google 安全验证。"
             reason = "login required"
         slot.usage = UsageSnapshot(**_previous_fields(previous), ok=False, error=reason)
         return slot.usage

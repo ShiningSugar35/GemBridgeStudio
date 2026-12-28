@@ -435,6 +435,7 @@ async function loadAccounts() {
     const customHidden = isCustom ? "" : "hidden";
     const echoModel = (a.custom_model_label || "").replace(/[^A-Za-z0-9]/g, "");
     const paused = !!a.paused;
+    const needsHuman = !!a.needs_human;
     const usage = a.usage || null;
     const curReservePct = clampReserveInt(a.current_reserve_percent ?? a.reserve_percent ?? 0);
     const wkReservePct = clampReserveInt(a.weekly_reserve_percent ?? a.reserve_percent ?? 0);
@@ -442,14 +443,18 @@ async function loadAccounts() {
     const quotaWarn = a.quota_blocked
       ? `<div class="acct-quota-warn">已保护（优雅收尾）：${escapeHtml(sanitizeQuotaReason(a.quota_block_reason))}</div>`
       : "";
+    const humanWarn = needsHuman
+      ? `<div class="acct-quota-warn">需人工检查：${escapeHtml(a.needs_human_reason || "请点击下方『连接器授权』或『进入该gemini主页』检查登录与 GemBridge 连接器。")}</div>`
+      : "";
     return `
-      <div class="acct-card ${paused || a.quota_blocked ? "acct-paused" : ""}">
+      <div class="acct-card ${paused || a.quota_blocked || needsHuman ? "acct-paused" : ""}">
         <div class="acct-top">
           <input class="acct-label" data-label="${escapeHtml(a.account_id)}" value="${escapeHtml(accountDisplayName(a))}" title="点击编辑备注名" />
           <button class="btn danger" data-del="${escapeHtml(a.account_id)}">删除</button>
         </div>
-        <div class="acct-projects">正在开发的项目：${Number(a.active_projects || 0)}个</div>
+        <div class="acct-projects">运行任务：${Number(a.active_tasks || 0)}个（项目：${Number(a.active_projects || 0)}个）</div>
         <div class="acct-usage">${escapeHtml(quotaText)}</div>
+        ${humanWarn}
         ${quotaWarn}
         <div class="form-row acct-reserve-row">
           <label class="muted" for="reserve-cur-${escapeHtml(a.account_id)}">5h预留%</label>
@@ -475,6 +480,7 @@ async function loadAccounts() {
         </div>
         <div class="form-row">
           <button class="btn secondary small" data-open="${escapeHtml(a.account_id)}">进入该gemini主页</button>
+          <button class="btn secondary small" data-connect="${escapeHtml(a.account_id)}" title="打开该账号的 Gemini 连接器页并自动填入 MCP 地址">连接器授权</button>
           <button class="btn secondary small" data-pause="${escapeHtml(a.account_id)}" data-paused="${paused ? "1" : "0"}">${paused ? "恢复使用" : "暂停使用"}</button>
         </div>
       </div>`;
@@ -553,6 +559,20 @@ async function loadAccounts() {
       try {
         const res = await api(`/api/accounts/${encodeURIComponent(btn.dataset.open)}/open-gemini`, { method: "POST" });
         if (!res.opened) toast("请先登录该账号");
+        loadAccounts();
+      } catch (err) { toast(err.message); }
+    });
+  });
+
+  document.querySelectorAll("[data-connect]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        const res = await api("/api/connect/gemini", {
+          method: "POST",
+          body: JSON.stringify({ target: "connector", account_id: btn.dataset.connect }),
+        });
+        toast(res.filled ? "已在该账号浏览器打开连接器页并填入 MCP 地址" : "已在该账号浏览器打开连接器页");
+        loadAccounts();
       } catch (err) { toast(err.message); }
     });
   });

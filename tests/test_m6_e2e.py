@@ -332,7 +332,8 @@ async def test_pipeline2_multi_root_ssh_mission_and_ralph_loop(tmp_path: Path) -
     await ssh_be.close()
 
 
-def test_cli_doctor_smoke(tmp_path: Path, capsys) -> None:
+def test_cli_doctor_smoke(tmp_path: Path, capsys, monkeypatch) -> None:
+    monkeypatch.setattr(cli, "_default_state_dir", lambda: tmp_path / "state")
     rc = cli.main(["doctor", "--workspace", str(tmp_path)])
     captured = capsys.readouterr()
     assert rc == 0
