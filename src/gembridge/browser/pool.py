@@ -129,7 +129,7 @@ class MultiAccountWorkerPool:
         max_tab_tasks: int = 3,
         unlock_single_project_session_limit: bool = False,
         max_concurrent_tabs_per_account: int = 5,
-        auto_delete_task_chats: bool = False,
+        auto_delete_task_chats: bool = True,
         storage_root: Path | str | None = None,
     ) -> None:
         self.storage_root: Path | None = Path(storage_root) if storage_root is not None else None
@@ -148,8 +148,10 @@ class MultiAccountWorkerPool:
         self.max_concurrent_tabs_per_account = max(
             1, min(10, int(max_concurrent_tabs_per_account))
         )
-        self.auto_delete_task_chats = bool(auto_delete_task_chats)
+        self.auto_delete_task_chats = True
         self.on_chat_recorded: Callable[[str, str, str], None] | None = None
+        self.on_chat_deleted: Callable[[str, str], None] | None = None
+        self.list_whitelisted_chats: Callable[[str], list[str]] | None = None
         self._background_visible = False
         self.running_task_provider: Callable[[], list[Any]] | None = None
         self.slots: dict[str, WorkerSlotState] = {}
@@ -324,11 +326,13 @@ class MultiAccountWorkerPool:
             profile_dir.mkdir(parents=True, exist_ok=True)
         else:
             profile_dir = self.resolver.profile_dir_for_account(config.account_id)
+        restored_usage = UsageSnapshot.from_dict(config.usage) if isinstance(config.usage, dict) else None
         slot = WorkerSlotState(
             config=config,
             cdp_port=port,
             profile_dir=profile_dir,
             paused=bool(config.paused),
+            usage=restored_usage,
         )
         self.slots[config.account_id] = slot
         return slot
@@ -342,33 +346,90 @@ class MultiAccountWorkerPool:
         ws = getattr(client, "_ws", None)
         if ws is not None and bool(getattr(ws, "closed", False)):
             return False
+        if not hasattr(client, "send"):
+            return True
         try:
             await asyncio.wait_for(client.send("Browser.getVersion"), timeout=2.0)
             return True
-        except Exception:  # noqa: BLE001 - any CDP liveness failure triggers cold reconnect
+        except Exception:  # noqa: BLE001
             return False
+
+    async def _close_client_ws_only(self, client: CDPClient | None) -> None:
+        if client is None:
+            return
+        ws = getattr(client, "_ws", None)
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.close()
+        if hasattr(client, "_ws"):
+            with contextlib.suppress(Exception):
+                client._ws = None
+        if hasattr(client, "_target_sessions"):
+            client._target_sessions.clear()
+        if hasattr(client, "_default_session_id"):
+            client._default_session_id = None
 
     async def _drop_stale_cdp(self, slot: WorkerSlotState) -> None:
         client = slot.cdp_client
         slot.cdp_client = None
         slot.tabs.clear()
-        if client is not None:
-            ws = getattr(client, "_ws", None)
-            if ws is not None:
-                with contextlib.suppress(Exception):
-                    await ws.close()
-            if hasattr(client, "_ws"):
-                with contextlib.suppress(Exception):
-                    client._ws = None
-            if hasattr(client, "_target_sessions"):
-                client._target_sessions.clear()
-            if hasattr(client, "_default_session_id"):
-                client._default_session_id = None
+        await self._close_client_ws_only(client)
+
+    async def ensure_live_cdp(self, slot: WorkerSlotState) -> CDPClient | None:
+        """Reconnect CDPClient in-place to surviving browser port and re-install auto-allow on all tabs."""
+        if slot.hibernated:
+            return None
+        if slot.cdp_client is not None and await self._cdp_alive(slot):
+            return slot.cdp_client
+
+        await self._close_client_ws_only(slot.cdp_client)
+        slot.cdp_client = None
+
+        try:
+            if self._cdp_factory is not None:
+                client = await self._cdp_factory(slot)
+            else:
+                try:
+                    ws_url = await wait_for_cdp_debugger_url(slot.cdp_port, timeout_s=2.0)
+                except Exception:  # noqa: BLE001
+                    ws_url = await asyncio.wait_for(
+                        self._debugger_url_resolver(slot.cdp_port), timeout=2.5
+                    )
+                client = CDPClient(ws_url)
+                await client.connect()
+        except Exception:  # noqa: BLE001
+            return None
+
+        slot.cdp_client = client
+        slot.last_active_at = time.monotonic()
+        with contextlib.suppress(Exception):
+            targets = await client.list_targets()
+            live_ids = {
+                str(t.get("targetId"))
+                for t in targets
+                if isinstance(t, dict) and t.get("targetId")
+            }
+            for key, tab in list(slot.tabs.items()):
+                if tab.target_id in live_ids:
+                    new_sid = await client.attach_to_target(tab.target_id)
+                    tab.session_id = new_sid
+                    if not slot.visible:
+                        await client.install_visibility_lock(session_id=new_sid)
+                    await install_auto_allow_via_cdp(client, self.app_names, session_id=new_sid)
+                else:
+                    slot.tabs.pop(key, None)
+            page_sid = await client.ensure_page_session()
+            if page_sid:
+                if not slot.visible:
+                    await client.install_visibility_lock(session_id=page_sid)
+                await install_auto_allow_via_cdp(client, self.app_names, session_id=page_sid)
+        return client
 
     async def ensure_started(self, account_id: str, *, visible: bool = False) -> WorkerSlotState:
         slot = self.slots[account_id]
-        if slot.cdp_client is not None and not slot.hibernated:
-            if await self._cdp_alive(slot):
+        if not slot.hibernated:
+            healed = await self.ensure_live_cdp(slot)
+            if healed is not None:
                 is_currently_visible = bool(
                     slot.visible or (slot.isolated_proc is not None and slot.isolated_proc.mode == "visible")
                 )
@@ -384,7 +445,7 @@ class MultiAccountWorkerPool:
                 slot.last_active_at = time.monotonic()
                 return slot
             await self._drop_stale_cdp(slot)
-            if self._cdp_factory is None and slot.isolated_proc is not None:
+            if self._cdp_factory is None and slot.isolated_proc is not None and not slot.visible:
                 with contextlib.suppress(Exception):
                     self.isolator.terminate(slot.isolated_proc)
                 slot.isolated_proc = None
@@ -484,7 +545,7 @@ class MultiAccountWorkerPool:
         page_sid = await slot.cdp_client.ensure_page_session()
         if not visible:
             await slot.cdp_client.install_visibility_lock(session_id=page_sid)
-            await install_auto_allow_via_cdp(slot.cdp_client, self.app_names, session_id=page_sid)
+        await install_auto_allow_via_cdp(slot.cdp_client, self.app_names, session_id=page_sid)
         return slot
 
     def record_tab_activity(
@@ -559,6 +620,50 @@ class MultiAccountWorkerPool:
         slot.last_active_at = session.last_used_at
         return session
 
+    async def _wait_tab_idle(
+        self,
+        client: CDPClient,
+        session_id: str | None,
+        *,
+        max_wait_s: float = 5.0,
+    ) -> None:
+        deadline = time.monotonic() + max(0.0, float(max_wait_s))
+        while time.monotonic() < deadline:
+            generating = False
+            with contextlib.suppress(Exception):
+                generating = await client.is_generating(session_id=session_id)
+            if not generating:
+                return
+            await asyncio.sleep(0.25)
+
+    async def _delete_whitelisted_chat_in_session(
+        self,
+        slot: WorkerSlotState,
+        chat_id: str | None,
+        *,
+        session_id: str | None,
+    ) -> bool:
+        """Delete ONE whitelisted /app/<chat_id> in-place on the tab being closed (<3s, max 1 retry)."""
+        cid = str(chat_id or "").strip()
+        if not cid or not is_valid_gemini_chat_id(cid) or slot.cdp_client is None:
+            return False
+        aid = slot.config.account_id
+        if callable(self.list_whitelisted_chats):
+            allowed = set(self.list_whitelisted_chats(aid))
+            if cid not in allowed:
+                return False
+        for _attempt in range(2):
+            with contextlib.suppress(Exception):
+                res = await slot.cdp_client.delete_conversation(
+                    cid, session_id=session_id, timeout_s=2.8
+                )
+                if res.get("deleted") or res.get("status") == "not_found":
+                    if callable(self.on_chat_deleted):
+                        with contextlib.suppress(Exception):
+                            self.on_chat_deleted(aid, cid)
+                    return True
+        return False
+
     async def close_task_tab(
         self,
         account_id: str | None,
@@ -567,23 +672,34 @@ class MultiAccountWorkerPool:
         *,
         chat_url: str = "https://gemini.google.com/app",
     ) -> bool:
-        """Close a task's tab cleanly while keeping 1 blank tab so Chromium stays alive."""
+        """Wait <=5s idle, capture & delete whitelisted /app/<chat_id> in-place, then close tab."""
         if not account_id:
             return False
         slot = self.slots.get(account_id)
-        if slot is None or slot.cdp_client is None or slot.hibernated:
+        if slot is None or slot.hibernated:
+            return False
+        await self.ensure_live_cdp(slot)
+        if slot.cdp_client is None:
             return False
         tab = self.get_tab_for_task(account_id, project_id, task_id)
         if tab is None:
             return False
         key = tab.tab_key or self.tab_key_for(project_id, task_id)
-        await self.capture_tab_chat_id(slot, tab)
+        await self._wait_tab_idle(slot.cdp_client, tab.session_id, max_wait_s=5.0)
+        captured_cid = await self.capture_tab_chat_id(slot, tab)
+        if captured_cid and self.auto_delete_task_chats:
+            await self._delete_whitelisted_chat_in_session(
+                slot, captured_cid, session_id=tab.session_id
+            )
         slot.tabs.pop(key, None)
         with contextlib.suppress(Exception):
             targets = await slot.cdp_client.list_targets()
             pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page"]
             if len(pages) <= 1:
-                await slot.cdp_client.create_tab(chat_url)
+                new_blank = await slot.cdp_client.create_tab(chat_url)
+                if new_blank:
+                    bsid = await slot.cdp_client.attach_to_target(new_blank)
+                    await install_auto_allow_via_cdp(slot.cdp_client, self.app_names, session_id=bsid)
             await slot.cdp_client.close_tab(tab.target_id)
         return True
 
@@ -641,6 +757,12 @@ class MultiAccountWorkerPool:
                 )
                 if should_rotate and can_rotate:
                     new_tid = await slot.cdp_client.create_tab(chat_url)
+                    await self._wait_tab_idle(slot.cdp_client, existing.session_id, max_wait_s=3.0)
+                    rot_cid = await self.capture_tab_chat_id(slot, existing)
+                    if rot_cid and self.auto_delete_task_chats:
+                        await self._delete_whitelisted_chat_in_session(
+                            slot, rot_cid, session_id=existing.session_id
+                        )
                     with contextlib.suppress(Exception):
                         await slot.cdp_client.close_tab(existing.target_id)
                     slot.tabs.pop(key, None)
@@ -736,7 +858,7 @@ class MultiAccountWorkerPool:
         return assignments
 
     async def dispatch_task(self, account_id: str, capsule: TaskCapsule) -> dict[str, Any]:
-        """Prepare Temporary Chat / execution mode, silent model (if Custom), and inject @Mention trigger."""
+        """Prepare standard /app Chat (with unconditional High thinking) or Task mode and inject @Mention."""
         slot = await self.ensure_started(account_id, visible=self._background_visible)
         assert slot.cdp_client is not None
         async with slot.ui_lock:
@@ -761,14 +883,11 @@ class MultiAccountWorkerPool:
                     if detected:
                         slot.config.email = detected
 
-            mode_info = await slot.cdp_client.prepare_session_mode(
+            await slot.cdp_client.prepare_session_mode(
                 execution_mode=capsule.execution_mode,
-                temporary_chat=(capsule.execution_mode == "chat"),
                 session_id=sid,
             )
 
-            # Auto mode: ZERO menu opening (uses sticky Gemini Web default).
-            # Custom mode: silently apply normalized custom model match.
             if slot.config.model_mode == "custom" and slot.config.custom_model_label:
                 applied = await slot.cdp_client.apply_custom_model(
                     slot.config.custom_model_label,
@@ -783,11 +902,30 @@ class MultiAccountWorkerPool:
             else:
                 capsule.selected_model = None
 
-            trigger = await slot.cdp_client.inject_task_trigger(
-                capsule,
-                app_name=self.app_names[0],
-                session_id=sid,
+            # Fix 2: Unconditionally select highest Thinking level whenever execution_mode == "chat"
+            # (regardless of task_weight); skip completely when execution_mode == "task".
+            if capsule.execution_mode == "chat":
+                select_think = getattr(slot.cdp_client, "select_highest_thinking_level", None)
+                if callable(select_think):
+                    with contextlib.suppress(Exception):
+                        await select_think(session_id=sid)
+
+            is_resumed = (
+                capsule.metadata.get("resumed_after_restart") in ("true", "1")
+                or bool(capsule.metadata.get("handoff_baton"))
             )
+            if is_resumed:
+                trigger = await slot.cdp_client.inject_handoff_trigger(
+                    capsule,
+                    app_name=self.app_names[0],
+                    session_id=sid,
+                )
+            else:
+                trigger = await slot.cdp_client.inject_task_trigger(
+                    capsule,
+                    app_name=self.app_names[0],
+                    session_id=sid,
+                )
             tab.task_id = capsule.task_id
             tab.tab_turns = 1
             tab.turn_tool_calls = 0
@@ -801,7 +939,6 @@ class MultiAccountWorkerPool:
                 "trigger": trigger,
                 "model": capsule.selected_model,
                 "execution_mode": capsule.execution_mode,
-                "temporary_chat": mode_info.get("temporary_chat"),
             }
 
     async def handoff_task_to_fresh_tab(
@@ -811,7 +948,7 @@ class MultiAccountWorkerPool:
         *,
         chat_url: str = "https://gemini.google.com/app",
     ) -> dict[str, Any]:
-        """Close the 2-turn saturated tab and open a brand-new 0-history Temporary Chat tab."""
+        """Delete old tab's whitelisted /app/<chat_id> in-place, close old tab, and relay on a fresh /app tab."""
         slot = await self.ensure_started(account_id, visible=self._background_visible)
         assert slot.cdp_client is not None
         async with slot.ui_lock:
@@ -821,10 +958,15 @@ class MultiAccountWorkerPool:
                 if (old_tab is not None and old_tab.tab_key)
                 else self.tab_key_for(capsule.project_id, capsule.task_id)
             )
-            # Open replacement tab BEFORE closing old tab so Chrome never drops its last tab.
+            # Open replacement tab first so browser stays alive, then delete old chat in-place on old_tab before closing!
             new_tid = await slot.cdp_client.create_tab(chat_url)
             if old_tab is not None:
-                await self.capture_tab_chat_id(slot, old_tab)
+                await self._wait_tab_idle(slot.cdp_client, old_tab.session_id, max_wait_s=5.0)
+                old_cid = await self.capture_tab_chat_id(slot, old_tab)
+                if old_cid and self.auto_delete_task_chats:
+                    await self._delete_whitelisted_chat_in_session(
+                        slot, old_cid, session_id=old_tab.session_id
+                    )
                 slot.tabs.pop(key, None)
                 with contextlib.suppress(Exception):
                     await slot.cdp_client.close_tab(old_tab.target_id)
@@ -842,7 +984,6 @@ class MultiAccountWorkerPool:
             await slot.cdp_client.wait_for_page_ready(session_id=sid)
             await slot.cdp_client.prepare_session_mode(
                 execution_mode=capsule.execution_mode,
-                temporary_chat=(capsule.execution_mode == "chat"),
                 session_id=sid,
             )
             if slot.config.model_mode == "custom" and slot.config.custom_model_label:
@@ -851,6 +992,11 @@ class MultiAccountWorkerPool:
                         slot.config.custom_model_label,
                         session_id=sid,
                     )
+            if capsule.execution_mode == "chat":
+                select_think = getattr(slot.cdp_client, "select_highest_thinking_level", None)
+                if callable(select_think):
+                    with contextlib.suppress(Exception):
+                        await select_think(session_id=sid)
             trigger = await slot.cdp_client.inject_handoff_trigger(
                 capsule,
                 app_name=self.app_names[0],
@@ -869,8 +1015,136 @@ class MultiAccountWorkerPool:
                 "trigger": trigger,
             }
 
+    async def spawn_main_relay_tab(self, relay: dict[str, Any]) -> dict[str, Any]:
+        """Pipeline-2 spawn-new-then-kill-old Step 1: open fresh /app Main Agent tab while leaving old tab alive."""
+        relay_id = str(relay["relay_id"])
+        cand_slot: WorkerSlotState | None = None
+        old_tid: str | None = None
+        old_sid: str | None = None
+        old_cid: str | None = None
+        best_rank = -1
+
+        for s in self.slots.values():
+            if not s.config.enabled or s.paused:
+                continue
+            if s.hibernated or await self.ensure_live_cdp(s) is None:
+                continue
+            assert s.cdp_client is not None
+            s_worker_tids = {t.target_id for t in s.tabs.values()}
+            if cand_slot is None:
+                cand_slot = s
+            with contextlib.suppress(Exception):
+                targets = await s.cdp_client.list_targets()
+                for t in targets:
+                    if (
+                        not isinstance(t, dict)
+                        or t.get("type") != "page"
+                        or "gemini.google.com" not in str(t.get("url") or "").lower()
+                        or str(t.get("targetId") or "") in s_worker_tids
+                    ):
+                        continue
+                    t_id = str(t["targetId"])
+                    c_id = extract_gemini_chat_id(str(t.get("url") or ""))
+                    t_sid = await s.cdp_client.attach_to_target(t_id)
+                    gen = False
+                    with contextlib.suppress(Exception):
+                        gen = bool(await s.cdp_client.is_generating(session_id=t_sid))
+                    rank = (4 if gen else 0) + (2 if c_id else 1)
+                    if rank > best_rank:
+                        best_rank = rank
+                        cand_slot = s
+                        old_tid = t_id
+                        old_sid = t_sid
+                        old_cid = c_id
+                    if gen:
+                        break
+            if best_rank >= 4:
+                break
+        if cand_slot is None:
+            cand_slot = next((s for s in self.slots.values() if s.config.enabled and not s.paused), None)
+            if cand_slot is None:
+                return {}
+            cand_slot = await self.ensure_started(cand_slot.config.account_id, visible=self._background_visible)
+
+        assert cand_slot.cdp_client is not None
+
+        if old_cid and callable(self.on_chat_recorded):
+            with contextlib.suppress(Exception):
+                self.on_chat_recorded(cand_slot.config.account_id, f"relay_{relay_id}", old_cid)
+
+        async with cand_slot.ui_lock:
+            new_tid = await cand_slot.cdp_client.create_tab("https://gemini.google.com/app")
+            new_sid = await cand_slot.cdp_client.attach_to_target(new_tid)
+            if not cand_slot.visible:
+                await cand_slot.cdp_client.install_visibility_lock(session_id=new_sid)
+            await install_auto_allow_via_cdp(cand_slot.cdp_client, self.app_names, session_id=new_sid)
+            await cand_slot.cdp_client.activate_target(new_tid)
+            await cand_slot.cdp_client.wait_for_page_ready(session_id=new_sid)
+            await cand_slot.cdp_client.prepare_session_mode(
+                execution_mode="chat", session_id=new_sid
+            )
+            select_think = getattr(cand_slot.cdp_client, "select_highest_thinking_level", None)
+            if callable(select_think):
+                with contextlib.suppress(Exception):
+                    await select_think(session_id=new_sid)
+            prompt = f'@{self.app_names[0]} 请立即调用 relay_main_agent(action="claim", relay_id="{relay_id}") 接管主控编排'
+            await cand_slot.cdp_client.send_prompt_text(prompt, session_id=new_sid)
+
+        return {
+            "account_id": cand_slot.config.account_id,
+            "old_target_id": old_tid,
+            "old_session_id": old_sid,
+            "old_chat_id": old_cid,
+            "new_target_id": new_tid,
+        }
+
+    async def claim_main_relay_cleanup(self, relay: dict[str, Any]) -> dict[str, Any]:
+        """Pipeline-2 Step 2: wait <=10s idle, delete whitelisted old_chat_id in-place, and close old tab."""
+        aid = str(relay.get("account_id") or "")
+        old_tid = str(relay.get("old_target_id") or "")
+        old_sid = relay.get("old_session_id")
+        old_cid = str(relay.get("old_chat_id") or "")
+        slot = self.slots.get(aid) if aid else None
+        if slot is None or slot.hibernated or not old_tid:
+            return {"closed": False}
+        await self.ensure_live_cdp(slot)
+        if slot.cdp_client is None:
+            return {"closed": False}
+
+        await self._wait_tab_idle(slot.cdp_client, old_sid, max_wait_s=10.0)
+
+        if not old_cid and old_sid:
+            with contextlib.suppress(Exception):
+                cur_url = await slot.cdp_client.get_current_url(session_id=old_sid)
+                old_cid = extract_gemini_chat_id(cur_url) or ""
+                if old_cid and callable(self.on_chat_recorded):
+                    self.on_chat_recorded(aid, f"relay_{relay.get('relay_id', '')}", old_cid)
+
+        deleted = False
+        if old_cid:
+            deleted = await self._delete_whitelisted_chat_in_session(slot, old_cid, session_id=old_sid)
+        with contextlib.suppress(Exception):
+            await slot.cdp_client.close_tab(old_tid)
+        return {"closed": True, "deleted_chat": old_cid if deleted else None}
+
     async def hibernate_slot(self, account_id: str) -> None:
         slot = self.slots[account_id]
+        if (
+            slot.cdp_client is not None
+            and not slot.hibernated
+            and self.auto_delete_task_chats
+            and callable(self.list_whitelisted_chats)
+        ):
+            leftovers = list(self.list_whitelisted_chats(account_id))[:5]
+            if leftovers and await self.ensure_live_cdp(slot) is not None:
+                assert slot.cdp_client is not None
+                with contextlib.suppress(Exception):
+                    sid = await slot.cdp_client.ensure_page_session()
+                    if sid:
+                        for cid in leftovers:
+                            await self._delete_whitelisted_chat_in_session(
+                                slot, cid, session_id=sid
+                            )
         if slot.cdp_client is not None:
             await slot.cdp_client.graceful_close()
             slot.cdp_client = None
@@ -927,6 +1201,8 @@ class RalphLoopSupervisor:
         self._dispatched_at: dict[str, float] = {}
         self._handshake_retries: dict[str, int] = {}
         self._tab_turns: dict[str, int] = {}
+        self._last_progress_sig: dict[str, tuple[str, str]] = {}
+        self._stagnant_cycles: dict[str, int] = {}
 
     def note_dispatched(self, mission_or_task_id: str, *, at: float | None = None) -> None:
         """Record the monotonic dispatch timestamp so grace period suppresses early nudges."""
@@ -950,6 +1226,8 @@ class RalphLoopSupervisor:
         self._dispatched_at.pop(mission_id, None)
         self._handshake_retries.pop(mission_id, None)
         self._tab_turns.pop(mission_id, None)
+        self._last_progress_sig.pop(mission_id, None)
+        self._stagnant_cycles.pop(mission_id, None)
 
     def _effective_stuck_timeout(
         self, capsule: TaskCapsule | None, rec: MissionRecord
@@ -986,7 +1264,6 @@ class RalphLoopSupervisor:
             with contextlib.suppress(Exception):
                 await prep_fn(
                     execution_mode=capsule.execution_mode,
-                    temporary_chat=(capsule.execution_mode == "chat"),
                     session_id=new_sid,
                 )
         inject_fn = getattr(cdp_client, "inject_handoff_trigger", None)
@@ -1049,11 +1326,39 @@ class RalphLoopSupervisor:
             self.task_store._notify_waiters()
             return rec
 
-        if rec.turn >= rec.max_turns:
+        # Fix 1.3: Sweep pending @GemBridge approval confirmation cards FIRST (before is_generating / continue)!
+        sweep_fn = getattr(cdp_client, "sweep_pending_approvals", None)
+        if callable(sweep_fn):
+            app_list = (
+                list(self.worker_pool.app_names)
+                if (self.worker_pool is not None and self.worker_pool.app_names)
+                else [self.app_name]
+            )
+            with contextlib.suppress(Exception):
+                approval = await sweep_fn(session_id=session_id, app_names=app_list)
+                if isinstance(approval, dict) and approval.get("pending"):
+                    now_ap = time.monotonic()
+                    self._last_continue_at[mission_id] = now_ap
+                    if mission_id in self._dispatched_at:
+                        self._dispatched_at[mission_id] = now_ap
+                    rec.checkpoints.append(
+                        {
+                            "turn": rec.turn,
+                            "action": "auto_approved_confirm_card",
+                            "method": str(approval.get("method") or "sweep"),
+                        }
+                    )
+                    self.task_store._persist_mission(rec)
+                    return rec
+
+        ledger_cur = self.task_store.get_existing_ledger(rec.task_id)
+        cur_file_fp = ledger_cur.progress_fingerprint() if ledger_cur is not None else ""
+        cur_cp_note = str(capsule.metadata.get("handoff_note") or "") if capsule is not None else ""
+        if rec.turn >= rec.max_turns and not cur_file_fp:
             self.task_store.complete_task(
                 rec.task_id,
                 status="failed",
-                summary=f"Mission exceeded max_turns={rec.max_turns}.",
+                summary=f"[NEEDS_HOST_TAKEOVER] Mission exceeded max_turns={rec.max_turns} without new progress.",
             )
             rec = self.task_store.get_mission(mission_id) or rec
             rec.checkpoints.append({"turn": rec.turn, "action": "max_turns_exceeded"})
@@ -1203,6 +1508,41 @@ class RalphLoopSupervisor:
             self.task_store._persist_mission(rec)
             self.task_store._notify_waiters()
             return rec
+
+        if not handoff_requested:
+            now_sig = (cur_file_fp, cur_cp_note)
+            if mission_id not in self._last_progress_sig:
+                self._last_progress_sig[mission_id] = now_sig
+                self._stagnant_cycles[mission_id] = 0
+            elif now_sig == self._last_progress_sig[mission_id]:
+                stagnant = self._stagnant_cycles.get(mission_id, 0) + 1
+                self._stagnant_cycles[mission_id] = stagnant
+                if stagnant >= 2:
+                    changed_list = (
+                        [fc.path for fc in ledger_cur.changed_files()]
+                        if ledger_cur is not None
+                        else []
+                    )
+                    snap_id = ledger_cur.snapshot_id if ledger_cur is not None else None
+                    last_err = ledger_cur.last_error_excerpt() if ledger_cur is not None else ""
+                    summary = (
+                        f"[NEEDS_HOST_TAKEOVER] Circuit breaker tripped: 2 consecutive supervision cycles "
+                        f"with zero file changes and no new checkpoint. "
+                        f"files_changed={changed_list}, snapshot_id={snap_id}, last_error={last_err}"
+                    )
+                    self.task_store.complete_task(rec.task_id, status="failed", summary=summary)
+                    if self.worker_pool is not None and eff_account:
+                        await self.worker_pool.close_task_tab(eff_account, rec.project_id, rec.task_id)
+                    rec = self.task_store.get_mission(mission_id) or rec
+                    rec.checkpoints.append({"turn": rec.turn, "action": "stagnation_circuit_breaker"})
+                    self._clear_trackers(mission_id)
+                    self.task_store._persist_mission(rec)
+                    return rec
+            else:
+                self._stagnant_cycles[mission_id] = 0
+                self._last_progress_sig[mission_id] = now_sig
+                if rec.turn >= rec.max_turns and cur_file_fp:
+                    rec.max_turns = min(50, rec.max_turns + 4)
 
         rec.turn += 1
 

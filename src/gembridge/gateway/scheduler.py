@@ -1,4 +1,4 @@
-"""Background scheduler with 60s-floor adaptive supervision, 5-tab capacity, and zero-lag wake."""
+"""Background scheduler with monotonic handshake timeout, OAuth fast isolation, and 15m piggyback usage."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from gembridge.core.models import IN_FLIGHT_TASK_STATUSES, TaskCapsule
+from gembridge.core.models import IN_FLIGHT_TASK_STATUSES, TaskCapsule, utc_now_iso
 from gembridge.gateway.mcp_hub import GemBridgeHub
 
 if TYPE_CHECKING:
@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 MIN_SUPERVISE_FLOOR_S = 60.0
 HANDSHAKE_CHECK_INTERVAL_S = 65.0
+HARD_HANDSHAKE_TIMEOUT_S = 90.0
+OAUTH_INVALID_CLIENT_ISOLATE_S = 45.0
 MAX_SUPERVISE_BACKOFF_S = 600.0
 
 
@@ -47,6 +49,13 @@ def compute_base_supervise_interval_s(
     return 75.0 if weight == "fast" else 150.0
 
 
+def _excluded_accounts_for(cap: TaskCapsule | None) -> set[str]:
+    if cap is None:
+        return set()
+    raw = cap.metadata.get("excluded_accounts") or ""
+    return {x.strip() for x in raw.split(",") if x.strip()}
+
+
 class BackgroundMissionScheduler:
     """Runs inside FastAPI lifespan to dispatch queued tasks, supervise Ralph-Loop, and hibernate."""
 
@@ -59,6 +68,8 @@ class BackgroundMissionScheduler:
         supervise_interval_s: float = 60.0,
         hibernate_interval_s: float = 30.0,
         stuck_timeout_s: float | None = None,
+        hard_handshake_timeout_s: float = HARD_HANDSHAKE_TIMEOUT_S,
+        oauth_invalid_client_isolate_s: float = OAUTH_INVALID_CLIENT_ISOLATE_S,
     ) -> None:
         self.hub = hub
         self.worker_pool = worker_pool
@@ -77,6 +88,8 @@ class BackgroundMissionScheduler:
         self.supervisor = supervisor
         self.supervise_interval_s = max(0.05, float(supervise_interval_s))
         self.hibernate_interval_s = max(0.1, float(hibernate_interval_s))
+        self.hard_handshake_timeout_s = max(1.0, float(hard_handshake_timeout_s))
+        self.oauth_invalid_client_isolate_s = max(1.0, float(oauth_invalid_client_isolate_s))
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake_event: asyncio.Event | None = None
         self._task: asyncio.Task[None] | None = None
@@ -129,23 +142,8 @@ class BackgroundMissionScheduler:
 
     def _schedule_tab_gc(self, account_id: str, project_id: str, task_id: str) -> None:
         async def _gc_and_wake() -> None:
-            captured: str | None = None
-            slot = self.worker_pool.slots.get(account_id)
-            if slot is not None:
-                tab = self.worker_pool.get_tab_for_task(account_id, project_id, task_id)
-                if tab is not None:
-                    with contextlib.suppress(Exception):
-                        captured = await self.worker_pool.capture_tab_chat_id(slot, tab)
             with contextlib.suppress(Exception):
                 await self.worker_pool.close_task_tab(account_id, project_id, task_id)
-            if self.worker_pool.auto_delete_task_chats and captured:
-                with contextlib.suppress(Exception):
-                    await self.worker_pool.delete_recorded_chats(
-                        account_id,
-                        [captured],
-                        on_deleted=self.hub.task_store.mark_chat_deleted,
-                        wake_if_hibernated=False,
-                    )
             self.notify()
 
         asyncio.create_task(_gc_and_wake(), name=f"gembridge-tab-gc-{task_id}")
@@ -164,7 +162,6 @@ class BackgroundMissionScheduler:
         return self._task is not None and not self._task.done()
 
     async def start(self) -> None:
-        """Start the background scheduling task inside the active event loop."""
         if self.is_running:
             return
         self._loop = asyncio.get_running_loop()
@@ -174,7 +171,6 @@ class BackgroundMissionScheduler:
         self._wake_event.set()
 
     async def stop(self) -> None:
-        """Stop the scheduler task cleanly without leaving dangling coroutines."""
         self._stop_flag = True
         if self._wake_event is not None:
             self._wake_event.set()
@@ -187,7 +183,6 @@ class BackgroundMissionScheduler:
         self.hub.task_store.remove_state_listener(self._on_task_state_event)
 
     def requeue_paused_for_account(self, account_id: str) -> list[str]:
-        """Put paused-by-user tasks back in the queue when the browser had to be closed."""
         ids = self.hub.task_store.resume_paused_for_account(account_id, requeue=True)
         for tid in ids:
             self._dispatched_tasks.discard(tid)
@@ -196,6 +191,39 @@ class BackgroundMissionScheduler:
         if ids:
             self.notify()
         return ids
+
+    async def _piggyback_refresh_usage_on_dispatch(self) -> None:
+        """Piggyback silent usage refresh ONLY on real task dispatch with >=15m (900s) cooldown."""
+        from gembridge.browser.usage_ops import (
+            USAGE_REFRESH_INTERVAL_S,
+            account_usage_needs_refresh,
+            refresh_usage,
+            slot_is_connected,
+            slot_reserve_percent,
+        )
+
+        now_mono = time.monotonic()
+        for aid, slot in list(self.worker_pool.slots.items()):
+            if not slot_is_connected(slot):
+                continue
+            has_reserve = slot_reserve_percent(slot) > 0
+            has_valid_snap = bool(
+                slot.usage is not None and slot.usage.ok and slot.usage.fetched_at is not None
+            )
+            due_by_age = account_usage_needs_refresh(slot, max_age_s=USAGE_REFRESH_INTERVAL_S)
+            cooldown_ok = (slot.last_usage_check <= 0.0) or (
+                (now_mono - slot.last_usage_check) >= USAGE_REFRESH_INTERVAL_S
+            )
+            if has_reserve and not has_valid_snap:
+                with contextlib.suppress(Exception):
+                    await refresh_usage(self.worker_pool, aid, wake_if_hibernated=True)
+            elif due_by_age and cooldown_ok and (has_reserve or not slot.hibernated):
+                with contextlib.suppress(Exception):
+                    await refresh_usage(
+                        self.worker_pool,
+                        aid,
+                        wake_if_hibernated=has_reserve,
+                    )
 
     async def dispatch_pending(self) -> list[dict[str, Any]]:
         """Dispatch pending TaskCapsules while enforcing per-project & 5-tab account limits."""
@@ -207,23 +235,9 @@ class BackgroundMissionScheduler:
         if not pending:
             return []
 
-        from gembridge.browser.usage_ops import (
-            account_usage_needs_refresh,
-            plan_balanced_fanout,
-            refresh_usage,
-            slot_is_connected,
-            slot_is_usable,
-            slot_reserve_percent,
-        )
+        from gembridge.browser.usage_ops import plan_balanced_fanout, slot_is_usable
 
-        # For accounts enforcing a quota reserve floor, refresh missing/stale usage first
-        # (uses a dedicated /usage tab so active conversations stay undisturbed).
-        for aid, slot in list(self.worker_pool.slots.items()):
-            if not slot_is_connected(slot) or slot_reserve_percent(slot) <= 0:
-                continue
-            if account_usage_needs_refresh(slot):
-                with contextlib.suppress(Exception):
-                    await refresh_usage(self.worker_pool, aid, wake_if_hibernated=True)
+        await self._piggyback_refresh_usage_on_dispatch()
 
         eligible_ids = {
             s.config.account_id for s in self.worker_pool.slots.values() if slot_is_usable(s)
@@ -244,9 +258,10 @@ class BackgroundMissionScheduler:
         planned: list[tuple[str, TaskCapsule]] = []
         unpinned: list[TaskCapsule] = []
         for cap in pending:
+            excl = _excluded_accounts_for(cap)
             if cap.account_id and cap.account_id in self.worker_pool.slots:
                 aid = cap.account_id
-                if aid not in eligible_ids:
+                if aid not in eligible_ids or aid in excl:
                     continue
                 if counts.get(aid, 0) >= max_tabs:
                     continue
@@ -259,8 +274,8 @@ class BackgroundMissionScheduler:
                 unpinned.append(cap)
 
         if unpinned:
-            # Preserve FIFO fairness across projects while balancing across accounts
             for cap in unpinned:
+                excl = _excluded_accounts_for(cap)
                 try:
                     assignments = plan_balanced_fanout(
                         self.worker_pool,
@@ -270,6 +285,7 @@ class BackgroundMissionScheduler:
                         active_projects_by_account=proj_busy,
                         enforce_capacity=True,
                         use_git_worktrees=False,
+                        excluded_accounts=excl,
                     )
                 except RuntimeError:
                     assignments = []
@@ -283,6 +299,9 @@ class BackgroundMissionScheduler:
         results: list[dict[str, Any]] = []
         for account_id, capsule in planned:
             try:
+                reset_budget = getattr(self.hub.dispatcher, "reset_turn_budget", None)
+                if callable(reset_budget):
+                    reset_budget(capsule.task_id)
                 res = await self.worker_pool.dispatch_task(account_id, capsule)
                 disp_now = time.monotonic()
                 status = (
@@ -291,8 +310,12 @@ class BackgroundMissionScheduler:
                 self._dispatched_tasks.add(capsule.task_id)
                 self._task_dispatched_at[capsule.task_id] = disp_now
                 self.supervisor.note_dispatched(capsule.task_id, at=disp_now)
-                self._current_interval[capsule.task_id] = HANDSHAKE_CHECK_INTERVAL_S
-                self._next_check_at[capsule.task_id] = disp_now + HANDSHAKE_CHECK_INTERVAL_S
+                self._current_interval[capsule.task_id] = min(
+                    HANDSHAKE_CHECK_INTERVAL_S, self.oauth_invalid_client_isolate_s
+                )
+                self._next_check_at[capsule.task_id] = disp_now + min(
+                    HANDSHAKE_CHECK_INTERVAL_S, self.oauth_invalid_client_isolate_s
+                )
                 self.hub.task_store.mark_dispatched(
                     capsule.task_id,
                     account_id=account_id,
@@ -300,15 +323,14 @@ class BackgroundMissionScheduler:
                     checkpoint_action=str(res.get("status") or "dispatched"),
                 )
                 results.append({"task_id": capsule.task_id, **res})
-            except Exception as exc:  # noqa: BLE001 - isolate single-task dispatch failure
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Failed dispatching task %s on %s: %s", capsule.task_id, account_id, exc
                 )
-                self.hub.task_store.mark_dispatched(
-                    capsule.task_id,
-                    account_id=account_id,
-                    status="needs_human",
-                    checkpoint_action=f"dispatch_error:{type(exc).__name__}",
+                self._release_unclaimed_or_failed_dispatch(
+                    capsule,
+                    account_id,
+                    reason=f"dispatch_error:{type(exc).__name__}:{str(exc)[:140]}",
                 )
                 results.append(
                     {
@@ -319,6 +341,67 @@ class BackgroundMissionScheduler:
                     }
                 )
         return results
+
+    def _release_unclaimed_or_failed_dispatch(
+        self,
+        capsule: TaskCapsule | None,
+        account_id: str,
+        *,
+        reason: str,
+        is_oauth_invalid_client: bool = False,
+    ) -> str:
+        """Release slot quota immediately; reassign once to healthy alt account or fail fast."""
+        from gembridge.browser.usage_ops import slot_is_usable
+
+        if capsule is None:
+            return "missing"
+        tid = capsule.task_id
+        self._dispatched_tasks.discard(tid)
+        self._task_dispatched_at.pop(tid, None)
+        self._next_check_at.pop(tid, None)
+        self._current_interval.pop(tid, None)
+        for m in self.hub.task_store.list_missions():
+            if m.task_id == tid:
+                self.supervisor._clear_trackers(m.mission_id)
+
+        excl = _excluded_accounts_for(capsule)
+        excl.add(account_id)
+        reassigned = int(capsule.metadata.get("handshake_reassignments") or "0")
+        alt_usable = any(
+            aid != account_id and aid not in excl and slot_is_usable(s)
+            for aid, s in self.worker_pool.slots.items()
+        )
+        if reassigned < 1 and alt_usable:
+            with self.hub.task_store._lock:
+                capsule.metadata["handshake_reassignments"] = str(reassigned + 1)
+                capsule.metadata["excluded_accounts"] = ",".join(sorted(excl))
+                capsule.account_id = None
+                capsule.status = "pending"
+                capsule.updated_at = utc_now_iso()
+                self.hub.task_store._persist_task(capsule)
+                for m in self.hub.task_store.list_missions():
+                    if m.task_id == tid:
+                        m.status = "queued"
+                        m.updated_at = utc_now_iso()
+                        m.checkpoints.append(
+                            {"turn": m.turn, "action": "handshake_reassigned", "from": account_id}
+                        )
+                        self.hub.task_store._persist_mission(m)
+            self.notify()
+            return "requeued"
+
+        if is_oauth_invalid_client:
+            msg = (
+                f"[NEEDS_HOST_TAKEOVER] OAuth invalid_client on {account_id} ({reason}): "
+                "请在 Gemini Connectors (gemini.google.com/u/0/customize/connectors) 删除旧 GemBridge 连接器后重新绑定。"
+            )
+        else:
+            msg = (
+                f"[NEEDS_HOST_TAKEOVER] Handshake unclaimed (get_pending_task unclaimed) "
+                f"on {account_id}: {reason}"
+            )
+        self.hub.task_store.complete_task(tid, status="failed", summary=msg)
+        return "failed"
 
     def next_check_at_for(self, task_id: str) -> float | None:
         return self._next_check_at.get(task_id)
@@ -333,10 +416,11 @@ class BackgroundMissionScheduler:
         force: bool = False,
         now: float | None = None,
     ) -> list[str]:
-        """Advance Ralph-Loop supervision only for missions whose adaptive timer is due."""
+        """Advance Ralph-Loop supervision with CDP-independent monotonic handshake timeout."""
         skip = skip_task_ids or set()
         current_now = time.monotonic() if now is None else float(now)
         last_tool_lookup = getattr(self.hub.dispatcher, "last_tool_call_at", None)
+        ensure_live = getattr(self.worker_pool, "ensure_live_cdp", None)
         advanced: list[str] = []
 
         for mission in self.hub.task_store.list_missions():
@@ -348,18 +432,61 @@ class BackgroundMissionScheduler:
             if not account_id:
                 continue
             slot = self.worker_pool.slots.get(account_id)
+            last_tool_at = last_tool_lookup(tid) if callable(last_tool_lookup) else None
+
+            in_handshake = (
+                (capsule is not None and capsule.status in ("dispatched", "handoff_pending"))
+                or mission.status in ("dispatched", "handoff_pending")
+            )
+            disp_at = self._task_dispatched_at.get(tid)
+            if disp_at is None:
+                disp_at = current_now
+                self._task_dispatched_at[tid] = disp_at
+            handshake_elapsed = max(0.0, current_now - disp_at)
+
+            # Pure server monotonic-clock handshake timeout & invalid_client isolation
+            # (Executes BEFORE checking CDP liveness so dead CDP never strands slots!)
+            if in_handshake and last_tool_at is None:
+                inv_at = getattr(self.hub.auth, "last_invalid_client_at", None)
+                oauth_blackhole = (
+                    inv_at is not None
+                    and float(inv_at) >= (disp_at - 2.0)
+                    and handshake_elapsed >= self.oauth_invalid_client_isolate_s
+                )
+                hard_timed_out = handshake_elapsed >= self.hard_handshake_timeout_s
+                if oauth_blackhole or hard_timed_out:
+                    if oauth_blackhole and slot is not None:
+                        slot.needs_human = True
+                    with contextlib.suppress(Exception):
+                        await self.worker_pool.close_task_tab(account_id, mission.project_id, tid)
+                    self._release_unclaimed_or_failed_dispatch(
+                        capsule,
+                        account_id,
+                        reason=(
+                            "oauth_invalid_client_45s"
+                            if oauth_blackhole
+                            else f"monotonic_timeout_{int(handshake_elapsed)}s"
+                        ),
+                        is_oauth_invalid_client=oauth_blackhole,
+                    )
+                    advanced.append(mission.mission_id)
+                    continue
+
+            if (
+                slot is not None
+                and not slot.hibernated
+                and callable(ensure_live)
+                and (slot.cdp_client is None or not await self.worker_pool._cdp_alive(slot))
+            ):
+                await ensure_live(slot)
+
             if slot is None or slot.cdp_client is None or slot.hibernated:
                 continue
 
             base_iv = compute_base_supervise_interval_s(capsule, mission)
-            last_tool_at = (
-                last_tool_lookup(tid) if callable(last_tool_lookup) else None
-            )
-
             handoff_req = bool(
                 capsule is not None and capsule.metadata.get("handoff_requested") == "1"
             )
-            # Active MCP heartbeat automatically postpones next supervision check (0 CDP queries!)
             if (
                 last_tool_at is not None
                 and not handoff_req
@@ -372,7 +499,6 @@ class BackgroundMissionScheduler:
 
             due_at = self._next_check_at.get(tid)
             if due_at is None:
-                disp_at = self._task_dispatched_at.get(tid, current_now)
                 self._current_interval[tid] = base_iv
                 due_at = disp_at + base_iv
                 self._next_check_at[tid] = due_at
@@ -382,13 +508,12 @@ class BackgroundMissionScheduler:
 
             from gembridge.browser.usage_ops import (
                 slot_is_usable,
-                slot_quota_action,
                 slot_quota_block_reason,
                 slot_reserve_percent,
             )
 
             q_reason = slot_quota_block_reason(slot) if slot_reserve_percent(slot) > 0 else None
-            block_cont = bool(q_reason) and slot_quota_action(slot) == "drain"
+            block_cont = bool(q_reason)
             has_alt = block_cont and any(
                 other_id != account_id and slot_is_usable(other_slot)
                 for other_id, other_slot in self.worker_pool.slots.items()
@@ -399,6 +524,7 @@ class BackgroundMissionScheduler:
                 with contextlib.suppress(Exception):
                     await self.worker_pool.capture_tab_chat_id(slot, tab)
             try:
+                prev_turn = mission.turn
                 updated = await self.supervisor.step_mission(
                     mission.mission_id,
                     slot.cdp_client,
@@ -411,11 +537,14 @@ class BackgroundMissionScheduler:
                     has_alternative_account=has_alt,
                     quota_block_reason=q_reason,
                 )
+                if updated.turn != prev_turn:
+                    reset_budget = getattr(self.hub.dispatcher, "reset_turn_budget", None)
+                    if callable(reset_budget):
+                        reset_budget(tid)
                 advanced.append(mission.mission_id)
                 after_now = time.monotonic() if now is None else float(now)
                 cap_after = self.hub.task_store.get_task(tid)
                 if updated.status == "queued" and cap_after is not None and cap_after.status == "pending":
-                    # Drained onto queue for transfer to another healthy account!
                     self._dispatched_tasks.discard(tid)
                     self._next_check_at.pop(tid, None)
                     self._current_interval.pop(tid, None)
@@ -423,7 +552,6 @@ class BackgroundMissionScheduler:
                     self._next_check_at.pop(tid, None)
                     self._current_interval.pop(tid, None)
                 elif mission.mission_id in self.supervisor._generating_since:
-                    # Still generating -> fast 10s recheck if handoff requested, else 1.5x backoff
                     still_handoff_req = bool(
                         cap_after is not None and cap_after.metadata.get("handoff_requested") == "1"
                     )
@@ -439,7 +567,7 @@ class BackgroundMissionScheduler:
                     next_base = compute_base_supervise_interval_s(cap_after, updated)
                     self._current_interval[tid] = next_base
                     self._next_check_at[tid] = after_now + next_base
-            except Exception as exc:  # noqa: BLE001 - keep loop alive across transient CDP errors
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("Ralph-Loop tick failed for %s: %s", mission.mission_id, exc)
                 self._next_check_at[tid] = current_now + MIN_SUPERVISE_FLOOR_S
         return advanced
@@ -454,98 +582,21 @@ class BackgroundMissionScheduler:
         return min(candidates)
 
     async def _reap_terminal_task_tabs(self) -> None:
-        """Close tabs bound to tasks that already reached a terminal state before dispatching."""
         for aid, slot in list(self.worker_pool.slots.items()):
             for tab in list(slot.tabs.values()):
                 if not tab.task_id:
                     continue
                 cap = self.hub.task_store.get_task(tab.task_id)
                 if cap is None or cap.status in ("completed", "failed", "cancelled"):
-                    captured: str | None = None
-                    with contextlib.suppress(Exception):
-                        captured = await self.worker_pool.capture_tab_chat_id(slot, tab)
                     with contextlib.suppress(Exception):
                         await self.worker_pool.close_task_tab(aid, tab.project_id, tab.task_id)
-                    if self.worker_pool.auto_delete_task_chats and captured:
-                        with contextlib.suppress(Exception):
-                            await self.worker_pool.delete_recorded_chats(
-                                aid,
-                                [captured],
-                                on_deleted=self.hub.task_store.mark_chat_deleted,
-                                wake_if_hibernated=False,
-                            )
-
-    async def _enforce_hard_stop_quotas(self) -> list[str]:
-        """Pause in-flight tasks immediately on accounts configured with quota_action='hard_stop'."""
-        from gembridge.browser.usage_ops import (
-            slot_quota_action,
-            slot_quota_block_reason,
-            slot_reserve_percent,
-        )
-
-        paused_ids: list[str] = []
-        for aid, slot in list(self.worker_pool.slots.items()):
-            if slot_reserve_percent(slot) <= 0 or slot_quota_action(slot) != "hard_stop":
-                continue
-            reason = slot_quota_block_reason(slot)
-            if not reason:
-                continue
-            notice = f"quota_reserve_reached (hard_stop): {reason}"
-            active_for_acct = [
-                t
-                for t in self.hub.task_store.running_tasks()
-                if t.account_id == aid
-            ]
-            if not active_for_acct:
-                continue
-            for cap in active_for_acct:
-                solidify = getattr(self.hub.task_store, "solidify_handoff_baton", None)
-                if callable(solidify):
-                    with contextlib.suppress(Exception):
-                        solidify(cap.task_id)
-                tab = self.worker_pool.get_tab_for_task(aid, cap.project_id, cap.task_id)
-                if tab is not None:
-                    with contextlib.suppress(Exception):
-                        await self.worker_pool.capture_tab_chat_id(slot, tab)
-                with contextlib.suppress(Exception):
-                    await self.worker_pool.close_task_tab(aid, cap.project_id, cap.task_id)
-            paused_now = self.hub.task_store.pause_running_for_account(aid, notice)
-            for tid in paused_now:
-                self._next_check_at.pop(tid, None)
-                self._current_interval.pop(tid, None)
-                paused_ids.append(tid)
-        return paused_ids
 
     async def run_once(
         self, *, force_supervise: bool = False, force_hibernate: bool = False
     ) -> dict[str, Any]:
-        """Execute one scheduling cycle (reap -> usage/hard_stop -> dispatch -> supervise -> hibernate)."""
+        """Execute one scheduling cycle (reap -> dispatch -> supervise -> hibernate; zero background usage poll)."""
         now = time.monotonic()
         await self._reap_terminal_task_tabs()
-        busy_accounts = set(self.hub.task_store.running_task_counts().keys())
-        from gembridge.browser.usage_ops import (
-            account_usage_needs_refresh,
-            refresh_due_usage,
-            refresh_usage,
-            slot_is_connected,
-            slot_reserve_percent,
-        )
-
-        await refresh_due_usage(self.worker_pool, busy_accounts=busy_accounts)
-        # Also refresh stale usage for busy accounts that have reserve protection enabled
-        # (uses a dedicated /usage tab so active chat tabs stay untouched).
-        for aid in list(busy_accounts):
-            slot = self.worker_pool.slots.get(aid)
-            if (
-                slot is not None
-                and slot_is_connected(slot)
-                and slot_reserve_percent(slot) > 0
-                and account_usage_needs_refresh(slot)
-                and not slot.ui_lock.locked()
-            ):
-                with contextlib.suppress(Exception):
-                    await refresh_usage(self.worker_pool, aid, wake_if_hibernated=False)
-        hard_stopped = await self._enforce_hard_stop_quotas()
         dispatched = await self.dispatch_pending()
         dispatched_ids = {
             str(item["task_id"]) for item in dispatched if item.get("task_id")
@@ -556,9 +607,14 @@ class BackgroundMissionScheduler:
         has_due_missions = any(
             now >= due for tid, due in self._next_check_at.items() if tid not in dispatched_ids
         )
+        has_handshake_missions = any(
+            m.status in ("dispatched", "handoff_pending") and m.task_id not in dispatched_ids
+            for m in self.hub.task_store.list_missions()
+        )
         if (
             force_supervise
             or has_due_missions
+            or has_handshake_missions
             or (now - self._last_supervise) >= max(MIN_SUPERVISE_FLOOR_S, self.supervise_interval_s)
         ):
             supervised = await self.supervise_missions(
@@ -577,13 +633,11 @@ class BackgroundMissionScheduler:
             "dispatched": dispatched,
             "supervised": supervised,
             "hibernated": hibernated,
-            "hard_stopped": hard_stopped,
         }
 
     async def _run_loop(self) -> None:
         assert self._wake_event is not None
         while not self._stop_flag:
-            # CRITICAL: clear BEFORE run_once() so concurrent enqueues/completions are never swallowed!
             self._wake_event.clear()
             try:
                 await self.run_once()

@@ -218,23 +218,23 @@ async def test_desktop_isolator_win_linux_and_visibility_switch(
 
 
 async def test_shadow_dom_auto_allow_scoping() -> None:
+    ok_once, tier_once = evaluate_auto_allow_candidate(
+        "允许一次",
+        "是否允许 GemBridge 执行命令？",
+        ["GemBridge"],
+    )
+    assert ok_once is True and tier_once == "primary"
+
     ok, tier = evaluate_auto_allow_candidate(
         "Always allow",
         "Allow GemBridge to call read_file on your workspace?",
         ["GemBridge"],
     )
-    assert ok is True and tier == "primary"
-
-    ok_zh, tier_zh = evaluate_auto_allow_candidate(
-        "允许一次",
-        "是否允许 GemBridge 执行命令？",
-        ["GemBridge"],
-    )
-    assert ok_zh is True and tier_zh == "fallback"
+    assert ok is True and tier == "fallback"
 
     # Unrelated MCP app or button outside whitelist must NOT click
     ok_other, reason = evaluate_auto_allow_candidate(
-        "Always allow",
+        "Allow",
         "Allow RandomOtherApp to delete files?",
         ["GemBridge"],
     )
@@ -242,12 +242,12 @@ async def test_shadow_dom_auto_allow_scoping() -> None:
 
     # Context beyond 1500 char guard cannot match trailing app name
     far_ctx = ("x" * 1600) + " GemBridge"
-    ok_far, _ = evaluate_auto_allow_candidate("Always allow", far_ctx, ["GemBridge"], max_context_chars=1500)
+    ok_far, _ = evaluate_auto_allow_candidate("Allow", far_ctx, ["GemBridge"], max_context_chars=1500)
     assert ok_far is False
 
     js = build_auto_allow_js(["GemBridge"], poll_interval_ms=600, max_context_chars=1500)
     assert "shadowRoot" in js
-    assert "WeakSet" in js
+    assert "gbApprovedAt" in js
     assert "MutationObserver" in js
     assert "600" in js
 

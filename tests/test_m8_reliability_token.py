@@ -183,6 +183,25 @@ async def test_ralph_loop_grace_cooldown_and_real_continue(
 
 
 async def test_cdp_client_js_fixes_and_send_continue(monkeypatch: pytest.MonkeyPatch) -> None:
+    bg_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _usage_cmd(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        bg_calls.append((method, dict(params or {})))
+        if method == "Target.createTarget":
+            return {"targetId": "t_usage_bg"}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "sid_usage_bg"}
+        if method == "Runtime.evaluate":
+            return {"result": {"value": {"gql": ['{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"currentUsagePercent":12,"weeklyUsagePercent":28}}}}}}'], "text": "", "bars": []}}}
+        return {}
+
+    cdp_u = CDPClient("ws://127.0.0.1:1/ws", command_handler=_usage_cmd)
+    u_res = await cdp_u.fetch_usage_limits()
+    assert u_res["ok"] is True and u_res["channel"] == "graphql"
+    assert any(m == "Target.createTarget" and p.get("background") is True for m, p in bg_calls)
+    assert any(m == "Page.navigate" and "/usage" in str(p.get("url")) for m, p in bg_calls)
+    assert any(m == "Target.closeTarget" and p.get("targetId") == "t_usage_bg" for m, p in bg_calls)
+
     captured: list[str] = []
 
     async def fake_eval(
@@ -193,13 +212,6 @@ async def test_cdp_client_js_fixes_and_send_continue(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(CDPClient, "evaluate_js", fake_eval)
     cdp = CDPClient("ws://127.0.0.1:1/ws")
-
-    await cdp.fetch_usage_limits()
-    js_usage = captured[-1]
-    assert "let settingsBtn = null;" in js_usage
-    assert "const settingsBtn" not in js_usage
-    assert js_usage.index("let settingsBtn = null;") < js_usage.index("for (let attempt")
-    assert "Boolean(settingsBtn)" in js_usage
 
     from gembridge.core.models import TaskCapsule
 
@@ -376,9 +388,9 @@ async def test_public_alias_tools_compact_json_and_prehydration(tmp_path: Path) 
     app = create_app(hub)
     transport = httpx.ASGITransport(app=app)
 
-    assert len(list_tools_for_scope("hub")) == 20
+    assert len(list_tools_for_scope("hub")) == 22
     pub_defs = list_tools_for_scope("hub", is_public_alias=True)
-    assert len(pub_defs) == 16
+    assert len(pub_defs) == 18
     assert "dispatch_autonomous_mission" not in {t["name"] for t in pub_defs}
     read_files_spec = next(s for s in pub_defs if s["name"] == "read_files")
     item_props = read_files_spec["inputSchema"]["properties"]["files"]["items"]["properties"]
@@ -388,10 +400,10 @@ async def test_public_alias_tools_compact_json_and_prehydration(tmp_path: Path) 
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:18765") as c:
         pub_list = await c.post("/mcp?token=hub-k", json=_rpc("tools/list"))
         pub_names = {t["name"] for t in pub_list.json()["result"]["tools"]}
-        assert len(pub_names) == 16 and "dispatch_autonomous_mission" not in pub_names
+        assert len(pub_names) == 18 and "dispatch_autonomous_mission" not in pub_names
 
         hub_list = await c.post("/mcp/hub/hub-k", json=_rpc("tools/list"))
-        assert len(hub_list.json()["result"]["tools"]) == 20
+        assert len(hub_list.json()["result"]["tools"]) == 22
 
         compact_r = await c.post(
             "/mcp/hub/hub-k",

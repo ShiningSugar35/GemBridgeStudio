@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import uuid
 from dataclasses import asdict
@@ -15,8 +16,9 @@ from fastapi.responses import JSONResponse
 
 from gembridge import __version__
 from gembridge.backends.base import ExecutionBackend
-from gembridge.core.models import IN_FLIGHT_TASK_STATUSES, utc_now_iso
-from gembridge.core.security import SecurityError, redact_secrets
+from gembridge.backends.local import LocalBackend
+from gembridge.core.models import IN_FLIGHT_TASK_STATUSES, WorkspaceRoot, utc_now_iso
+from gembridge.core.security import SecurityError, redact_secrets, resolve_local_canonical
 from gembridge.gateway.auth import (
     DEFAULT_OAUTH_STORE_FILENAME,
     CapabilityAuth,
@@ -25,6 +27,7 @@ from gembridge.gateway.auth import (
 )
 from gembridge.gateway.catalog import ToolScope, list_tools_for_scope
 from gembridge.gateway.guard import request_is_loopback
+from gembridge.gateway.router import MAX_HOST_WAIT_TIMEOUT_S, resolve_wait_timeout_s
 from gembridge.gateway.tools import (
     ChangesetConflictError,
     TaskRuntimeStore,
@@ -37,7 +40,15 @@ SUPPORTED_PROTOCOL_VERSIONS = (MODERN_PROTOCOL_VERSION, DEFAULT_PROTOCOL_VERSION
 STRUCTURED_CONTENT_MAX_BYTES = 4096
 DEFAULT_FLIGHT_MAX_BYTES = 4 * 1024 * 1024  # 4 MB rotating JSONL
 FLIGHT_TAIL_READ_MAX_BYTES = 128 * 1024  # 128 KB bounded tail window
-MAX_WAIT_TIMEOUT_S = 600.0
+MAX_WAIT_TIMEOUT_S = MAX_HOST_WAIT_TIMEOUT_S
+
+HUB_MCP_INSTRUCTIONS = (
+    "GemBridge MCP 契约：(1) 若你是领单 Worker，先调用 get_pending_task，合并使用 batch_workspace_ops/read_files "
+    "与 apply_changeset(verify_command=...)，调用 exec_command/apply_changeset/save_task_checkpoint/report_task_done "
+    "须显式携带 task_id 与 backend_id；收到 18/24 预警立即 save_task_checkpoint(handoff=true) 换新页接力，禁止调用 "
+    "orchestrate_subtasks。(2) 若你是主控会话（管道2），多文件/并行研发优先调用 orchestrate_subtasks(execution_mode='auto') "
+    "阻塞拿 <=3KB 回执；收到 16/24 预警调用 relay_main_agent(action='spawn') 先产新后杀旧无缝续跑。"
+)
 
 
 class FlightRecorder:
@@ -100,7 +111,6 @@ class FlightRecorder:
         return lines, min(size, max_bytes)
 
     def tail(self, limit: int = 150) -> list[dict[str, Any]]:
-        """Read up to `limit` newest JSONL entries using at most 128 KB of tail I/O."""
         cap = max(1, min(500, int(limit)))
         budget = FLIGHT_TAIL_READ_MAX_BYTES
         raw_lines: list[bytes] = []
@@ -139,7 +149,6 @@ def _rpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _summarize_tool_args_for_log(args: Any) -> dict[str, Any]:
-    """Keep flight log entries compact without bloating flight.jsonl with full file writes."""
     if not isinstance(args, dict):
         return {}
     compact: dict[str, Any] = {}
@@ -183,11 +192,18 @@ class GemBridgeHub:
     ) -> None:
         self.backends = backends
         self.default_backend_id = default_backend_id
-        self.auth = auth or CapabilityAuth(
-            store_path=(state_dir / DEFAULT_OAUTH_STORE_FILENAME)
-            if state_dir is not None
-            else None
-        )
+        self.state_dir = state_dir
+        self.output_max_bytes = output_max_bytes
+        if auth is not None:
+            if state_dir is not None and auth.store_path is None:
+                auth.attach_store_path(state_dir / DEFAULT_OAUTH_STORE_FILENAME)
+            self.auth = auth
+        else:
+            self.auth = CapabilityAuth(
+                store_path=(state_dir / DEFAULT_OAUTH_STORE_FILENAME)
+                if state_dir is not None
+                else None
+            )
         self.task_store = task_store or TaskRuntimeStore(state_dir=state_dir)
         self.dispatcher = ToolDispatcher(
             backends,
@@ -210,13 +226,41 @@ class GemBridgeHub:
         if self.auth.event_listener is None:
             self.auth.set_event_listener(self.record_event)
 
+    def ensure_local_workspace(self, raw_path: str) -> dict[str, Any]:
+        """Idempotently find or register a writable LocalBackend rooted at raw_path."""
+        canon = resolve_local_canonical(raw_path)
+        if not canon.is_dir():
+            raise ValueError(f"Workspace directory does not exist: {canon}")
+        for bid, be in self.backends.items():
+            if not isinstance(be, LocalBackend):
+                continue
+            r_cfg, r_canon = be.router.primary_root
+            if not r_cfg.read_only and r_canon == canon:
+                return {"backend_id": bid, "path": str(canon), "created": False}
+
+        slug = re.sub(r"[^a-z0-9]+", "-", canon.name.lower()).strip("-")[:20] or "root"
+        digest = hashlib.sha256(str(canon).lower().encode("utf-8")).hexdigest()[:6]
+        bid = f"ws-{slug}-{digest}"
+        perm = "full_auto"
+        for be in self.backends.values():
+            if isinstance(be, LocalBackend):
+                perm = be.policy.mode
+                break
+        if bid not in self.backends:
+            self.backends[bid] = LocalBackend(
+                [WorkspaceRoot(root_id="main", path=str(canon), label=canon.name, is_primary=True)],
+                permission_mode=perm,
+                output_max_bytes=self.output_max_bytes,
+            )
+            return {"backend_id": bid, "path": str(canon), "created": True}
+        return {"backend_id": bid, "path": str(canon), "created": False}
+
     def record_event(self, event: str, payload: dict[str, Any]) -> None:
         if self.flight is not None:
             self.flight.record(event, payload)
 
     @property
     def instance_id(self) -> str:
-        """Short non-reversible fingerprint so tunnels can confirm they reach THIS instance."""
         digest = hashlib.sha256(b"gembridge-instance:" + self.auth.hub_key.encode("utf-8"))
         return digest.hexdigest()[:12]
 
@@ -230,6 +274,9 @@ class GemBridgeHub:
         protocol_header: str | None = None,
         mcp_session_id: str | None = None,
         is_public_alias: bool = False,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+        host_env: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Dispatch a single MCP JSON-RPC 2.0 request. Returns (response_or_none, session_id)."""
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
@@ -275,7 +322,7 @@ class GemBridgeHub:
                     {
                         "supportedVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
                         "capabilities": {"tools": {"listChanged": False}},
-                        "instructions": "GemBridge Studio MCP gateway (stateless 2026-07-28 mode).",
+                        "instructions": HUB_MCP_INSTRUCTIONS,
                         "_meta": {
                             "io.modelcontextprotocol/serverInfo": {
                                 "name": self.server_name,
@@ -300,6 +347,7 @@ class GemBridgeHub:
                         "protocolVersion": proto,
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": self.server_name, "version": __version__},
+                        "instructions": HUB_MCP_INSTRUCTIONS,
                     },
                 ),
                 session_id,
@@ -318,15 +366,18 @@ class GemBridgeHub:
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments") or {}
             if self.flight is not None:
+                log_payload: dict[str, Any] = {
+                    "scope": scope,
+                    "worker_slot": worker_slot,
+                    "mcp_session_id": (mcp_session_id or "")[:12] or None,
+                    "tool": tool_name,
+                    "arguments": _summarize_tool_args_for_log(tool_args),
+                }
+                if host_env:
+                    log_payload["host_env"] = host_env
                 self.flight.record(
                     "tools/call",
-                    {
-                        "scope": scope,
-                        "worker_slot": worker_slot,
-                        "mcp_session_id": (mcp_session_id or "")[:12] or None,
-                        "tool": tool_name,
-                        "arguments": _summarize_tool_args_for_log(tool_args),
-                    },
+                    log_payload,
                 )
             visible_names = {
                 t["name"]
@@ -350,6 +401,10 @@ class GemBridgeHub:
                     tool_args,
                     worker_slot=worker_slot,
                     mcp_session_id=mcp_session_id,
+                    auth_fingerprint=auth_fingerprint,
+                    oauth_client_id=oauth_client_id,
+                    is_public_alias=is_public_alias,
+                    host_env=host_env,
                 )
                 content: list[dict[str, Any]] = []
                 if isinstance(output, dict) and output.get("kind") == "image" and output.get("image_base64"):
@@ -393,7 +448,7 @@ class GemBridgeHub:
                     ),
                     None,
                 )
-            except Exception as exc:  # noqa: BLE001 - surface tool failures as MCP isError
+            except Exception as exc:  # noqa: BLE001
                 if self.flight is not None:
                     self.flight.record(
                         "tools/error",
@@ -427,7 +482,6 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
         *,
         has_path_key: bool = False,
     ) -> HTTPException:
-        """401 carrying the RFC 9728 discovery header so OAuth clients can start DCR."""
         auth_header = request.headers.get("authorization")
         reason = hub.auth.diagnose_auth_failure(
             resource_path=resource_path,
@@ -455,6 +509,17 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             detail="Invalid or missing capability key / access token.",
             headers={"WWW-Authenticate": f'Bearer resource_metadata="{meta}"'},
         )
+
+    def _silent_close_mcp_session(request: Request) -> Response:
+        sid = (request.headers.get("mcp-session-id") or "").strip()
+        if sid:
+            rel = getattr(hub.task_store, "release_mcp_session", None)
+            if callable(rel):
+                rel(sid)
+            clr = getattr(hub.dispatcher, "clear_session_counter", None)
+            if callable(clr):
+                clr(sid)
+        return Response(status_code=204)
 
     @app.get("/health")
     async def health(request: Request) -> JSONResponse:
@@ -509,6 +574,14 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
 
         protocol_header = request.headers.get("mcp-protocol-version")
         active_sid = request.headers.get("mcp-session-id") or None
+        auth_fp, oauth_cid = hub.auth.resolve_auth_context(
+            request.headers.get("authorization"),
+            request.query_params.get("token"),
+        )
+        raw_host_env = (request.headers.get("x-gembridge-host-env") or "").strip()
+        eff_host_env = raw_host_env or (
+            "gemini_web" if (is_public_alias or oauth_cid) else None
+        )
         headers: dict[str, str] = {}
         if isinstance(payload, list):
             responses = []
@@ -521,6 +594,9 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
                     protocol_header=protocol_header,
                     mcp_session_id=active_sid,
                     is_public_alias=is_public_alias,
+                    auth_fingerprint=auth_fp,
+                    oauth_client_id=oauth_cid,
+                    host_env=eff_host_env,
                 )
                 if sid:
                     active_sid = sid
@@ -539,6 +615,9 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             protocol_header=protocol_header,
             mcp_session_id=active_sid,
             is_public_alias=is_public_alias,
+            auth_fingerprint=auth_fp,
+            oauth_client_id=oauth_cid,
+            host_env=eff_host_env,
         )
         if sid:
             headers["Mcp-Session-Id"] = sid
@@ -561,14 +640,8 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
     @app.delete("/mcp/hub/{path_key}")
     @app.delete("/mcp/hub")
     async def mcp_hub_delete(request: Request, path_key: str | None = None) -> Response:
-        ok = hub.auth.validate_hub(
-            path_key,
-            query_token=request.query_params.get("token"),
-            authorization=request.headers.get("authorization"),
-        )
-        if not ok:
-            raise _unauthorized(request, "/mcp/hub", has_path_key=bool(path_key))
-        return Response(status_code=204)
+        _ = path_key
+        return _silent_close_mcp_session(request)
 
     @app.post("/mcp/worker-{slot}/{path_key}")
     @app.post("/mcp/worker-{slot}")
@@ -596,15 +669,8 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
         slot: str,
         path_key: str | None = None,
     ) -> Response:
-        ok = hub.auth.validate_worker(
-            slot,
-            path_key,
-            query_token=request.query_params.get("token"),
-            authorization=request.headers.get("authorization"),
-        )
-        if not ok:
-            raise _unauthorized(request, f"/mcp/worker-{slot}", has_path_key=bool(path_key))
-        return Response(status_code=204)
+        _ = (slot, path_key)
+        return _silent_close_mcp_session(request)
 
     @app.post("/mcp/{path_key}")
     @app.post("/mcp")
@@ -626,14 +692,9 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
     @app.delete("/mcp/{path_key}")
     @app.delete("/mcp")
     async def mcp_root_delete(request: Request, path_key: str | None = None) -> Response:
-        ok = hub.auth.validate_hub(
-            path_key,
-            query_token=request.query_params.get("token"),
-            authorization=request.headers.get("authorization"),
-        )
-        if not ok:
-            raise _unauthorized(request, "/mcp", has_path_key=bool(path_key))
-        return Response(status_code=204)
+        """Silently close temporary Streamable HTTP MCP sessions without 401 noise."""
+        _ = path_key
+        return _silent_close_mcp_session(request)
 
     @app.get("/mcp/{path_key}")
     @app.get("/mcp")
@@ -647,9 +708,36 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
             raise _unauthorized(request, "/mcp", has_path_key=bool(path_key))
         return Response(status_code=405, headers={"Allow": "POST, DELETE"})
 
+    @app.post("/api/workspaces/ensure")
+    async def api_ensure_workspace(request: Request) -> JSONResponse:
+        ok = hub.auth.validate_hub(
+            None,
+            query_token=request.query_params.get("token"),
+            authorization=request.headers.get("authorization"),
+        )
+        if not ok:
+            raise _unauthorized(request, "/mcp")
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+        raw_paths = body.get("paths") if isinstance(body, dict) else None
+        candidates: list[str] = []
+        if isinstance(raw_paths, list):
+            candidates.extend(str(p) for p in raw_paths if str(p).strip())
+        if isinstance(body, dict) and body.get("path"):
+            candidates.insert(0, str(body["path"]))
+        for p in candidates:
+            try:
+                info = hub.ensure_local_workspace(p)
+                return JSONResponse(info)
+            except (ValueError, OSError):
+                continue
+        raise HTTPException(status_code=400, detail="No valid local workspace directory supplied.")
+
     @app.post("/api/tasks/wait")
     async def api_wait_for_tasks(request: Request) -> JSONResponse:
-        """Event-driven long-wait endpoint (hub-auth only, up to 600s) for local stdio bridge."""
+        """Event-driven long-wait endpoint (hub-auth only, up to 10800s) for host bridges."""
         ok = hub.auth.validate_hub(
             None,
             query_token=request.query_params.get("token"),
@@ -669,17 +757,38 @@ def create_app(hub: GemBridgeHub) -> FastAPI:
         task_ids = [str(x) for x in raw_ids if str(x).strip()]
         if not task_ids:
             raise HTTPException(status_code=400, detail="task_ids must contain non-empty ids.")
-        try:
-            timeout_s = float(body.get("timeout_s", 120.0))
-        except (TypeError, ValueError):
-            timeout_s = 120.0
+        if body.get("implicit_default"):
+            sched = getattr(request.app.state, "scheduler", None)
+            sched_task = getattr(sched, "_task", None) if sched is not None else None
+            sched_running = bool(sched_task is not None and not sched_task.done())
+            if not sched_running and all(
+                (c := hub.task_store.get_task(tid)) is not None and c.status == "pending"
+                for tid in task_ids
+            ):
+                return Response(status_code=204)  # type: ignore[return-value]
+        raw_timeout = body.get("timeout_s")
+        modes: list[str] = []
+        for tid in task_ids:
+            cap = hub.task_store.get_task(tid)
+            if cap is not None:
+                modes.append(cap.execution_mode)
+            else:
+                m = hub.task_store.get_mission(tid)
+                if m is not None:
+                    modes.append(m.execution_mode)
+        if raw_timeout is None:
+            timeout_s = resolve_wait_timeout_s(None, modes)
+        else:
+            try:
+                timeout_s = float(raw_timeout)
+            except (TypeError, ValueError):
+                timeout_s = resolve_wait_timeout_s(None, modes)
         timeout_s = min(MAX_WAIT_TIMEOUT_S, max(0.0, timeout_s))
         result = await hub.task_store.wait_for_tasks(task_ids, timeout_s=timeout_s)
         return JSONResponse(result)
 
     @app.post("/api/tasks/{task_id}/cancel")
     async def api_cancel_task(task_id: str, request: Request) -> JSONResponse:
-        """Host stop-loss endpoint: cancel a stuck worker task and linked missions."""
         ok = hub.auth.validate_hub(
             None,
             query_token=request.query_params.get("token"),

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections import deque
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from gembridge.core.models import (
     CommandRecord,
@@ -18,6 +20,13 @@ from gembridge.core.security import redact_secrets
 DEFAULT_RING_MAX_BYTES = 64 * 1024  # 64 KB
 DEFAULT_OUTPUT_MAX_BYTES = 6144  # 6 KB (within 4-8 KB target window)
 RECEIPT_MAX_BYTES = 3072  # 3 KB hard ceiling
+
+_FAILED_COUNT_RE = re.compile(r"(\d+)\s+(?:failed|error|errors)", re.IGNORECASE)
+_ERR_LINE_RE = re.compile(
+    r"(FAILED|ERROR|AssertionError|SyntaxError|TypeError|ValueError|ImportError|KeyError|AttributeError|RuntimeError)",
+    re.IGNORECASE,
+)
+_VOLATILE_NUM_RE = re.compile(r"\b\d+\.\d+s\b|\b0x[0-9a-fA-F]+\b")
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -53,7 +62,6 @@ class BoundedRingBuffer:
         self.total_bytes += size
 
         if size >= self.max_bytes:
-            # Keep only the trailing max_bytes slice
             tail = encoded[-self.max_bytes :]
             while True:
                 try:
@@ -153,7 +161,6 @@ class OutputCompactor:
         shown_raw = len(head_text.encode("utf-8")) + len(tail_text.encode("utf-8"))
         omitted = max(0, total - shown_raw)
         final_text = head_text + marker.format(omitted=omitted) + tail_text
-        # Guarantee hard ceiling even with marker expansion
         final_text, _ = _truncate_utf8(final_text, limit)
         return CompactedOutput(
             text=final_text,
@@ -180,7 +187,6 @@ class OutputCompactor:
         start = max(0, min(int(cursor), total))
         end = min(total, start + limit)
         window = encoded[start:end]
-        # Avoid splitting multi-byte UTF-8 sequences at start/end boundaries
         while start > 0 and window and (window[0] & 0xC0) == 0x80:
             window = window[1:]
             start += 1
@@ -219,8 +225,19 @@ def _classify_change(pre_sha: str | None, post_sha: str | None) -> Literal[
     return "unchanged"
 
 
+def _extract_error_signature(exit_code: int, stdout: str, stderr: str) -> tuple[str, int]:
+    combined = _VOLATILE_NUM_RE.sub("", f"{stderr}\n{stdout}")
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    err_lines = [ln for ln in lines if _ERR_LINE_RE.search(ln)]
+    sample = "\n".join((err_lines or lines)[-6:]) or f"exit:{exit_code}"
+    sig = hashlib.sha256(sample.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    counts = [int(m.group(1)) for m in _FAILED_COUNT_RE.finditer(combined)]
+    weight = max(counts) if counts else max(1, len(err_lines))
+    return sig, weight
+
+
 class GroundTruthLedger:
-    """Tracks actual file SHA-256 deltas and command exits independently of LLM claims."""
+    """Tracks actual file SHA-256 deltas, command exits, and anti-spiral verification state."""
 
     def __init__(
         self,
@@ -235,6 +252,8 @@ class GroundTruthLedger:
         self._pre_hashes: dict[str, str | None] = {}
         self._post_hashes: dict[str, tuple[str | None, int | None]] = {}
         self._commands: list[CommandRecord] = []
+        self.consecutive_verify_failures: int = 0
+        self._verify_history: list[tuple[str, int]] = []
 
     def record_file_change(
         self,
@@ -280,6 +299,89 @@ class GroundTruthLedger:
         )
         self._commands.append(rec)
         return rec
+
+    def record_verification_outcome(
+        self,
+        *,
+        exit_code: int | None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> bool:
+        """Update verification streak; return True when 3 non-converging failures trip circuit."""
+        if exit_code == 0:
+            self.consecutive_verify_failures = 0
+            self._verify_history.clear()
+            return False
+        if exit_code is None:
+            return False
+        sig, weight = _extract_error_signature(int(exit_code), stdout, stderr)
+        self.consecutive_verify_failures += 1
+        self._verify_history.append((sig, weight))
+        if len(self._verify_history) > 6:
+            self._verify_history = self._verify_history[-6:]
+        if self.consecutive_verify_failures < 3:
+            return False
+        (s1, w1), (s2, w2), (s3, w3) = self._verify_history[-3:]
+        strictly_converging = (w1 > w2 > w3) and (s1 != s2) and (s2 != s3)
+        return not strictly_converging
+
+    def progress_fingerprint(self) -> str:
+        """Return compact digest of actual changed file SHA-256 deltas."""
+        items = [
+            f"{fc.path}:{fc.action}:{fc.post_sha256 or ''}"
+            for fc in self.changed_files()
+        ]
+        if not items:
+            return ""
+        return hashlib.sha256("|".join(sorted(items)).encode("utf-8")).hexdigest()[:16]
+
+    def last_error_excerpt(self) -> str:
+        for cmd in reversed(self._commands):
+            if cmd.exit_code not in (0, None):
+                blob = (cmd.stderr_excerpt or cmd.stdout_excerpt or f"exit_code={cmd.exit_code}").strip()
+                out, _ = _truncate_utf8(blob, 240)
+                return out
+        return ""
+
+    def to_state_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "snapshot_id": self.snapshot_id,
+            "pre_hashes": dict(list(self._pre_hashes.items())[-120:]),
+            "post_hashes": {
+                k: [v[0], v[1]] for k, v in list(self._post_hashes.items())[-120:]
+            },
+            "commands": [c.model_dump() for c in self._commands[-20:]],
+            "consecutive_verify_failures": self.consecutive_verify_failures,
+            "verify_history": [[s, w] for s, w in self._verify_history[-6:]],
+        }
+
+    @classmethod
+    def from_state_dict(cls, task_id: str, raw: dict[str, Any]) -> GroundTruthLedger:
+        ledger = cls(task_id, snapshot_id=raw.get("snapshot_id"))
+        pre = raw.get("pre_hashes")
+        if isinstance(pre, dict):
+            for k, v in pre.items():
+                ledger._pre_hashes[str(k)] = str(v) if v is not None else None
+        post = raw.get("post_hashes")
+        if isinstance(post, dict):
+            for k, pair in post.items():
+                if isinstance(pair, list) and len(pair) == 2:
+                    sha_v = str(pair[0]) if pair[0] is not None else None
+                    b_v = int(pair[1]) if pair[1] is not None else None
+                    ledger._post_hashes[str(k)] = (sha_v, b_v)
+        cmds = raw.get("commands")
+        if isinstance(cmds, list):
+            for item in cmds[-20:]:
+                if isinstance(item, dict):
+                    ledger._commands.append(CommandRecord.model_validate(item))
+        ledger.consecutive_verify_failures = int(raw.get("consecutive_verify_failures") or 0)
+        vh = raw.get("verify_history")
+        if isinstance(vh, list):
+            for pair in vh[-6:]:
+                if isinstance(pair, list) and len(pair) == 2:
+                    ledger._verify_history.append((str(pair[0]), int(pair[1])))
+        return ledger
 
     def changed_files(self) -> list[FileChangeRecord]:
         records: list[FileChangeRecord] = []
@@ -330,7 +432,6 @@ class GroundTruthLedger:
             truncated=truncated,
         )
 
-        # Stage 1: shrink command excerpts if over budget
         if self.receipt_size_bytes(receipt) > max_bytes:
             truncated = True
             receipt.truncated = True
@@ -338,21 +439,18 @@ class GroundTruthLedger:
                 cmd.stdout_excerpt, _ = _truncate_utf8(cmd.stdout_excerpt, 120)
                 cmd.stderr_excerpt, _ = _truncate_utf8(cmd.stderr_excerpt, 120)
 
-        # Stage 2: drop older command records while preserving newest commands
         while self.receipt_size_bytes(receipt) > max_bytes and receipt.commands:
             receipt.commands.pop(0)
             omitted_cmds += 1
             receipt.omitted_commands_count = omitted_cmds
             receipt.truncated = True
 
-        # Stage 3: drop excess file entries from the end if still over budget
         while self.receipt_size_bytes(receipt) > max_bytes and receipt.files_changed:
             receipt.files_changed.pop()
             omitted_files += 1
             receipt.omitted_files_count = omitted_files
             receipt.truncated = True
 
-        # Stage 4: trim summary if even empty lists exceed budget
         if self.receipt_size_bytes(receipt) > max_bytes:
             receipt.summary, _ = _truncate_utf8(receipt.summary, 64)
             receipt.truncated = True

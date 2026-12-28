@@ -8,6 +8,8 @@ import contextlib
 import json
 import os
 import posixpath
+import re
+import tempfile
 import threading
 import time
 import uuid
@@ -34,27 +36,47 @@ from gembridge.core.models import (
     utc_now_iso,
 )
 from gembridge.core.outline import build_code_outline
-from gembridge.core.security import redact_secrets
+from gembridge.core.security import SecurityError, redact_secrets
 from gembridge.core.snapshots import CASSnapshotStore, sha256_bytes
 from gembridge.gateway.catalog import TOOL_CATALOG
+from gembridge.gateway.router import classify_execution_mode, resolve_wait_timeout_s
 
 SESSION_AFFINITY_MAX = 256
 HANDOFF_BATON_MAX_BYTES = 2048
+TURN_TOOL_BUDGET_SOFT_WARN = 18
+MAIN_AGENT_RELAY_SOFT_WARN = 16
 CLAIMABLE_TASK_STATUSES = ("pending", "dispatched", "handoff_pending")
 TERMINAL_OR_BLOCKED_STATUSES = ("cancelled", "completed", "failed", "needs_human", "paused")
 
+_VERIFY_CMD_RE = re.compile(
+    r"\b(pytest|py\.test|unittest|ruff|flake8|mypy|pyright|tsc|eslint|vitest|jest|"
+    r"npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+(?:test|check)|go\s+test|"
+    r"dotnet\s+test|mvn\s+test|gradle\s+test|make\s+(?:test|check))\b",
+    re.IGNORECASE,
+)
+
 WORKER_EXECUTION_HINT = (
     "优先用 batch_workspace_ops / read_files 合并只读探索，用 apply_changeset(verify_command=...) "
-    "一步完成改码与测试验证；若单轮工具预算将尽仍未完成，可调用 save_task_checkpoint"
-    "（或在 report_task_done(status='paused', summary=...) / 留存进度）等待系统自动换新页接力。"
+    "一步完成改码与测试验证；每次调用 exec_command / apply_changeset / save_task_checkpoint / "
+    "report_task_done 均须显式携带 task_id 与 backend_id；已落盘无误的文件严禁重复重读；"
+    "若收到 18/24 单轮预算预警仍未完结，立即调用 save_task_checkpoint(task_id=..., next_steps=..., handoff=True) 换新页接力。"
 )
 
 
-def _atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_json_write(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    raw = (json.dumps(payload, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".gb_run_", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 @dataclass
@@ -69,7 +91,7 @@ class MissionRecord:
     instructions: str
     status: str = "queued"
     turn: int = 0
-    max_turns: int = 12
+    max_turns: int = 20
     execution_mode: str = "chat"
     expected_duration_s: float | None = None
     context_files: list[str] = field(default_factory=list)
@@ -118,6 +140,9 @@ class TaskRuntimeStore:
         self._snapshot_groups: dict[str, list[str]] = {}
         self._last_tool_call_at: dict[str, float] = {}
         self._session_task_map: OrderedDict[str, str] = OrderedDict()
+        self._auth_task_map: dict[str, set[str]] = {}
+        self._client_task_map: dict[str, set[str]] = {}
+        self._main_relays: dict[str, dict[str, Any]] = {}
         self._chat_history_path = (state_dir / "task_chat_history.json") if state_dir is not None else None
         self._task_chats: list[dict[str, Any]] = []
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
@@ -255,6 +280,21 @@ class TaskRuntimeStore:
                 self._missions[rec.mission_id] = rec
             except (OSError, json.JSONDecodeError, TypeError):
                 continue
+        for path in sorted(self.runs_dir.glob("ledger_*.json")):
+            try:
+                raw_l = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw_l, dict) and raw_l.get("task_id"):
+                    ltid = str(raw_l["task_id"])
+                    self._ledgers[ltid] = GroundTruthLedger.from_state_dict(ltid, raw_l)
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                continue
+        for path in sorted(self.runs_dir.glob("relay_*.json")):
+            try:
+                raw_r = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw_r, dict) and raw_r.get("relay_id"):
+                    self._main_relays[str(raw_r["relay_id"])] = raw_r
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                continue
         for path in sorted(self.runs_dir.glob("task_*.json")):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
@@ -266,18 +306,29 @@ class TaskRuntimeStore:
                 )
             except (OSError, json.JSONDecodeError, ValueError, TypeError):
                 continue
-        # Startup zombie repair: tasks left in-flight by a dead process must not stay running.
-        for rec in self._missions.values():
-            if rec.status in ("running", "dispatched", "handoff_pending", "queued", "pending"):
-                rec.status = "failed"
-                rec.updated_at = utc_now_iso()
-                rec.checkpoints.append({"turn": rec.turn, "action": "interrupted_by_restart"})
-                self._persist_mission(rec)
-        for cap in self._tasks.values():
-            if cap.status in ("running", "dispatched", "handoff_pending", "pending"):
-                cap.status = "failed"
+
+        for cap in list(self._tasks.values()):
+            if cap.status in ("running", "dispatched", "handoff_pending"):
+                self.solidify_handoff_baton(cap.task_id)
+                cap.status = "pending"
+                cap.account_id = None
+                cap.metadata["resumed_after_restart"] = "true"
                 cap.updated_at = utc_now_iso()
                 self._persist_task(cap)
+            elif cap.status == "pending":
+                ledger = self._ledgers.get(cap.task_id)
+                if (ledger is not None and ledger.changed_files()) or cap.metadata.get("handoff_note"):
+                    self.solidify_handoff_baton(cap.task_id)
+                    cap.status = "pending"
+                    cap.metadata["resumed_after_restart"] = "true"
+                    self._persist_task(cap)
+
+        for rec in list(self._missions.values()):
+            if rec.status in ("running", "dispatched", "handoff_pending", "queued", "pending"):
+                rec.status = "queued"
+                rec.updated_at = utc_now_iso()
+                rec.checkpoints.append({"turn": rec.turn, "action": "resumed_after_restart"})
+                self._persist_mission(rec)
 
     def _persist_mission(self, rec: MissionRecord) -> None:
         if self.runs_dir is None:
@@ -289,32 +340,87 @@ class TaskRuntimeStore:
             return
         _atomic_json_write(self.runs_dir / f"task_{capsule.task_id}.json", capsule.model_dump())
 
-    def bind_session_task(self, mcp_session_id: str | None, task_id: str) -> None:
-        """Bind Mcp-Session-Id -> task_id in a 256-entry bounded LRU (updating on fresh-tab handoff)."""
-        sid = (mcp_session_id or "").strip()
-        if not sid or not task_id:
+    def persist_ledger(self, task_id: str) -> None:
+        if self.runs_dir is None:
             return
         with self._lock:
-            stale = [
-                old_sid
-                for old_sid, mapped_tid in self._session_task_map.items()
-                if mapped_tid == task_id and old_sid != sid
-            ]
-            for old_sid in stale:
-                self._session_task_map.pop(old_sid, None)
-            self._session_task_map[sid] = task_id
-            self._session_task_map.move_to_end(sid)
-            while len(self._session_task_map) > SESSION_AFFINITY_MAX:
-                self._session_task_map.popitem(last=False)
+            ledger = self._ledgers.get(task_id)
+            if ledger is None:
+                return
+            payload = ledger.to_state_dict()
+        _atomic_json_write(self.runs_dir / f"ledger_{task_id}.json", payload)
+
+    def save_main_relay(self, relay: dict[str, Any]) -> None:
+        rid = str(relay["relay_id"])
+        with self._lock:
+            self._main_relays[rid] = dict(relay)
+        if self.runs_dir is not None:
+            _atomic_json_write(self.runs_dir / f"relay_{rid}.json", relay)
+
+    def get_main_relay(self, relay_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            item = self._main_relays.get(str(relay_id))
+            return dict(item) if item is not None else None
+
+    def current_turn_for_task(self, task_id: str) -> int:
+        with self._lock:
+            for m in self._missions.values():
+                if m.task_id == task_id:
+                    return int(m.turn)
+        return 0
+
+    def bind_session_task(
+        self,
+        mcp_session_id: str | None,
+        task_id: str,
+        *,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+    ) -> None:
+        if not task_id:
+            return
+        sid = (mcp_session_id or "").strip()
+        afp = (auth_fingerprint or "").strip()
+        cid = (oauth_client_id or "").strip()
+        with self._lock:
+            if sid:
+                stale = [
+                    old_sid
+                    for old_sid, mapped_tid in self._session_task_map.items()
+                    if mapped_tid == task_id and old_sid != sid
+                ]
+                for old_sid in stale:
+                    self._session_task_map.pop(old_sid, None)
+                self._session_task_map[sid] = task_id
+                self._session_task_map.move_to_end(sid)
+                while len(self._session_task_map) > SESSION_AFFINITY_MAX:
+                    self._session_task_map.popitem(last=False)
+            if afp:
+                self._auth_task_map.setdefault(afp, set()).add(task_id)
+            if cid:
+                self._client_task_map.setdefault(cid, set()).add(task_id)
+
+    def release_mcp_session(self, mcp_session_id: str | None) -> None:
+        sid = (mcp_session_id or "").strip()
+        if not sid:
+            return
+        with self._lock:
+            self._session_task_map.pop(sid, None)
 
     def unbind_task_sessions(self, task_id: str) -> None:
         with self._lock:
-            stale = [sid for sid, tid in self._session_task_map.items() if tid == task_id]
-            for sid in stale:
+            for sid in [s for s, t in self._session_task_map.items() if t == task_id]:
                 self._session_task_map.pop(sid, None)
+            for afp, aset in list(self._auth_task_map.items()):
+                aset.discard(task_id)
+                if not aset:
+                    self._auth_task_map.pop(afp, None)
+            for cid, tset in list(self._client_task_map.items()):
+                tset.discard(task_id)
+                if not tset:
+                    self._client_task_map.pop(cid, None)
 
     def resolve_task_by_session(self, mcp_session_id: str | None) -> str | None:
-        """Return active task_id bound to Mcp-Session-Id, or None if unbound/terminal."""
         sid = (mcp_session_id or "").strip()
         if not sid:
             return None
@@ -328,6 +434,50 @@ class TaskRuntimeStore:
                 return None
             self._session_task_map.move_to_end(sid)
             return tid
+
+    def resolve_task_by_auth(
+        self,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+    ) -> str | None:
+        afp = (auth_fingerprint or "").strip()
+        cid = (oauth_client_id or "").strip()
+        with self._lock:
+            if afp and afp in self._auth_task_map:
+                live_afp = [
+                    tid
+                    for tid in list(self._auth_task_map[afp])
+                    if (c := self._tasks.get(tid)) is not None and c.status == "running"
+                ]
+                if len(live_afp) == 1:
+                    return live_afp[0]
+            if cid and cid in self._client_task_map:
+                live = [
+                    tid
+                    for tid in list(self._client_task_map[cid])
+                    if (c := self._tasks.get(tid)) is not None and c.status == "running"
+                ]
+                if len(live) == 1:
+                    return live[0]
+        return None
+
+    def is_worker_bound(
+        self,
+        *,
+        mcp_session_id: str | None = None,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+    ) -> bool:
+        if self.resolve_task_by_session(mcp_session_id) is not None:
+            return True
+        return self.resolve_task_by_auth(auth_fingerprint, oauth_client_id) is not None
+
+    def task_has_other_session(self, task_id: str, mcp_session_id: str | None) -> bool:
+        sid = (mcp_session_id or "").strip()
+        if not sid or not task_id:
+            return False
+        with self._lock:
+            return any(t == task_id and s != sid for s, t in self._session_task_map.items())
 
     def enqueue_task(self, capsule: TaskCapsule) -> TaskCapsule:
         with self._lock:
@@ -550,6 +700,8 @@ class TaskRuntimeStore:
         claim: bool = True,
         mcp_session_id: str | None = None,
         checkpoint_note: str | None = None,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
     ) -> TaskCapsule | None:
         """Strictly gated task claim: blocks terminal/foreign-running tasks and binds Mcp-Session-Id."""
         sid = (mcp_session_id or "").strip() or None
@@ -561,10 +713,16 @@ class TaskRuntimeStore:
                 if cand is None or cand.status in TERMINAL_OR_BLOCKED_STATUSES:
                     return None
                 if cand.status == "running":
-                    if not claim:
-                        target = cand
-                    elif sid and self._session_task_map.get(sid) == cand.task_id:
-                        # Idempotent re-read from the EXACT same MCP session
+                    other_bound = self.task_has_other_session(cand.task_id, sid)
+                    if (
+                        not claim
+                        or (sid and self._session_task_map.get(sid) == cand.task_id)
+                        or (
+                            not other_bound
+                            and auth_fingerprint
+                            and cand.task_id in self._auth_task_map.get(auth_fingerprint, set())
+                        )
+                    ):
                         target = cand
                     else:
                         return None
@@ -628,8 +786,13 @@ class TaskRuntimeStore:
                             rec.checkpoints.append({"turn": rec.turn, "action": "claimed"})
                             self._persist_mission(rec)
                     transitioned = True
-                if sid:
-                    self.bind_session_task(sid, target.task_id)
+                if sid or auth_fingerprint or oauth_client_id:
+                    self.bind_session_task(
+                        sid,
+                        target.task_id,
+                        auth_fingerprint=auth_fingerprint,
+                        oauth_client_id=oauth_client_id,
+                    )
 
         if transitioned:
             self._emit_state_event(
@@ -935,13 +1098,20 @@ class TaskRuntimeStore:
         title: str = "",
         context_files: list[str] | None = None,
         task_weight: Literal["fast", "deep"] = "deep",
-        execution_mode: ExecutionMode = "chat",
+        execution_mode: ExecutionMode = "auto",
         expected_duration_s: float | None = None,
-        max_turns: int = 12,
+        max_turns: int = 20,
         acceptance_command: str | None = None,
         scope_paths: list[str] | None = None,
     ) -> MissionRecord:
-        mode: ExecutionMode = "task" if str(execution_mode or "chat").lower() == "task" else "chat"
+        mode: ExecutionMode = classify_execution_mode(
+            execution_mode=execution_mode,
+            instructions=instructions,
+            title=title,
+            expected_duration_s=expected_duration_s,
+            scope_paths=scope_paths,
+            context_files=context_files,
+        )
         exp_dur: float | None = None
         if expected_duration_s is not None:
             exp_dur = max(60.0, min(1800.0, float(expected_duration_s)))
@@ -1119,11 +1289,49 @@ class ToolDispatcher:
         self.compactor = OutputCompactor(max_bytes=output_max_bytes, redact=True)
         self._apply_lock = asyncio.Lock()
         self.availability_checker: Callable[[], tuple[bool, str]] | None = None
+        self.blocked_accounts_provider: Callable[[], list[dict[str, str]]] | None = None
+        self.capacity_summary_provider: Callable[[str], tuple[int, list[dict[str, Any]]]] | None = None
+        self.main_relay_spawner: Callable[[dict[str, Any]], Any] | None = None
+        self.main_relay_claimer: Callable[[dict[str, Any]], Any] | None = None
         self._last_tool_call_at: dict[str, float] = self.task_store._last_tool_call_at
         self.on_tool_activity: Callable[..., None] | None = None
+        self._turn_tool_counts: dict[tuple[str, int], int] = {}
+        self._main_session_tool_counts: dict[str, int] = {}
+        self._main_session_last_call_at: dict[str, float] = {}
+        self._orchestrating_main_actors: dict[str, int] = {}
+        self._known_main_sessions: OrderedDict[str, None] = OrderedDict()
+
+    @staticmethod
+    def _main_actor_key(
+        mcp_session_id: str | None = None,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+    ) -> str | None:
+        return (
+            (auth_fingerprint or "").strip()
+            or (oauth_client_id or "").strip()
+            or (mcp_session_id or "").strip()
+            or None
+        )
+
+    def _remember_main_session(self, mcp_session_id: str | None) -> None:
+        sid = (mcp_session_id or "").strip()
+        if not sid:
+            return
+        self._known_main_sessions[sid] = None
+        self._known_main_sessions.move_to_end(sid)
+        while len(self._known_main_sessions) > SESSION_AFFINITY_MAX:
+            self._known_main_sessions.popitem(last=False)
+
+    def reset_turn_budget(self, task_id: str) -> None:
+        for k in [k for k in self._turn_tool_counts if k[0] == task_id]:
+            self._turn_tool_counts.pop(k, None)
+
+    def clear_session_counter(self, mcp_session_id: str) -> None:
+        self._main_session_tool_counts.pop(mcp_session_id, None)
+        self._main_session_last_call_at.pop(mcp_session_id, None)
 
     def last_tool_call_at(self, task_id: str) -> float | None:
-        """Return monotonic timestamp of the most recent tool call for task_id (if any)."""
         return self._last_tool_call_at.get(str(task_id))
 
     def _emit_tool_activity(
@@ -1142,25 +1350,133 @@ class ToolDispatcher:
             except TypeError:
                 cb(account_id, project_id, task_completed)
 
+    @staticmethod
+    def _extract_arg_paths(args: dict[str, Any]) -> list[str]:
+        paths: list[str] = []
+        for k in ("path", "cwd"):
+            v = args.get(k)
+            if isinstance(v, str) and v.strip() and v.strip() != ".":
+                paths.append(normalize_posix(v.strip()))
+        for list_k in ("files", "ops", "operations"):
+            arr = args.get(list_k)
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, dict):
+                        p = item.get("path") or item.get("cwd")
+                        if isinstance(p, str) and p.strip() and p.strip() != ".":
+                            paths.append(normalize_posix(p.strip()))
+        return paths
+
     def _resolve_task_id(
         self,
         task_id: Any,
         worker_slot: str | None = None,
         mcp_session_id: str | None = None,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+        args: dict[str, Any] | None = None,
     ) -> str | None:
-        """Resolve omitted task_id via Mcp-Session-Id affinity first, then unambiguous slot/sole task."""
         if task_id is not None and str(task_id).strip():
-            return str(task_id).strip()
+            explicit_tid = str(task_id).strip()
+            cap_ex = self.task_store.get_task(explicit_tid)
+            if mcp_session_id and cap_ex is not None and cap_ex.status in IN_FLIGHT_TASK_STATUSES:
+                self.task_store.bind_session_task(
+                    mcp_session_id,
+                    explicit_tid,
+                    auth_fingerprint=auth_fingerprint,
+                    oauth_client_id=oauth_client_id,
+                )
+            return explicit_tid
+
         bound = self.task_store.resolve_task_by_session(mcp_session_id)
         if bound:
             return bound
+
+        sid_clean = (mcp_session_id or "").strip()
+        if sid_clean and sid_clean in self._known_main_sessions:
+            return None
+
+        actor_key = self._main_actor_key(mcp_session_id, auth_fingerprint, oauth_client_id)
+        main_unblocked_active = bool(
+            actor_key
+            and actor_key in self._main_session_last_call_at
+            and self._orchestrating_main_actors.get(actor_key, 0) == 0
+        )
+        resolved: str | None = None
+        if not main_unblocked_active:
+            resolved = self.task_store.resolve_task_by_auth(
+                auth_fingerprint, oauth_client_id
+            )
         running = [c for c in self.task_store.running_tasks() if c.status == "running"]
-        if worker_slot:
-            matched = [c for c in running if c.account_id == worker_slot]
-            return matched[0].task_id if len(matched) == 1 else None
-        if len(running) == 1:
-            return running[0].task_id
-        return None
+        if resolved is None and args and running:
+            arg_bid = str(args.get("backend_id") or "").strip()
+            arg_paths = self._extract_arg_paths(args)
+            if arg_paths:
+                path_hits: list[str] = []
+                for cap in running:
+                    if arg_bid and cap.backend_id != arg_bid:
+                        continue
+                    prefixes = [
+                        normalize_posix(p).rstrip("/")
+                        for p in [*cap.scope_paths, *cap.context_files]
+                        if str(p).strip()
+                    ]
+                    if any(
+                        ap == pf or ap.startswith(pf + "/")
+                        for ap in arg_paths
+                        for pf in prefixes
+                        if pf
+                    ):
+                        path_hits.append(cap.task_id)
+                if len(path_hits) == 1:
+                    resolved = path_hits[0]
+            if resolved is None and arg_bid:
+                bid_hits = [c.task_id for c in running if c.backend_id == arg_bid]
+                if len(bid_hits) == 1:
+                    resolved = bid_hits[0]
+
+        if resolved is None:
+            if worker_slot:
+                matched = [c for c in running if c.account_id == worker_slot]
+                if len(matched) == 1:
+                    resolved = matched[0].task_id
+            elif (
+                not main_unblocked_active
+                and len(running) == 1
+                and not self.task_store.task_has_other_session(
+                running[0].task_id, mcp_session_id
+                )
+            ):
+                resolved = running[0].task_id
+
+        if resolved and mcp_session_id:
+            self.task_store.bind_session_task(
+                mcp_session_id,
+                resolved,
+                auth_fingerprint=auth_fingerprint,
+                oauth_client_id=oauth_client_id,
+            )
+        return resolved
+
+    def _trip_verify_circuit_breaker(self, task_id: str, ledger: GroundTruthLedger) -> dict[str, Any]:
+        changed = [fc.path for fc in ledger.changed_files()]
+        last_err = ledger.last_error_excerpt()
+        summary = (
+            f"[NEEDS_HOST_TAKEOVER] Verification circuit breaker tripped after "
+            f"{ledger.consecutive_verify_failures} consecutive non-converging failures. "
+            f"files_changed={changed}, snapshot_id={ledger.snapshot_id}, last_error={last_err}"
+        )
+        receipt = self.task_store.complete_task(task_id, status="failed", summary=summary)
+        return {
+            "circuit_breaker_tripped": True,
+            "needs_host_takeover": True,
+            "task_id": task_id,
+            "status": "failed",
+            "snapshot_id": ledger.snapshot_id,
+            "files_changed": changed,
+            "last_error": last_err,
+            "receipt": receipt.model_dump(),
+        }
 
     def _get_backend(self, backend_id: str | None) -> tuple[str, ExecutionBackend]:
         bid = backend_id or self.default_backend_id
@@ -1415,23 +1731,224 @@ class ToolDispatcher:
         *,
         worker_slot: str | None = None,
         mcp_session_id: str | None = None,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+        is_public_alias: bool = False,
+        host_env: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._dispatch_tool_impl(
+            name,
+            arguments,
+            worker_slot=worker_slot,
+            mcp_session_id=mcp_session_id,
+            auth_fingerprint=auth_fingerprint,
+            oauth_client_id=oauth_client_id,
+            is_public_alias=is_public_alias,
+            host_env=host_env,
+        )
+
+    def detect_caller_pipeline(
+        self,
+        name: str,
+        *,
+        resolved_tid: str | None = None,
+        worker_slot: str | None = None,
+        mcp_session_id: str | None = None,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+        is_public_alias: bool = False,
+        host_env: str | None = None,
+    ) -> tuple[str, str]:
+        """Deterministically classify active runtime into worker_subagent, pipeline_2_gemini_main, or pipeline_1_host."""
+        if worker_slot or resolved_tid or name in ("get_pending_task", "report_task_done", "save_task_checkpoint"):
+            return "worker_subagent", "gemini_worker"
+        if self.task_store.resolve_task_by_session(mcp_session_id) is not None:
+            return "worker_subagent", "gemini_worker"
+        sid_clean = (mcp_session_id or "").strip()
+        actor_key = self._main_actor_key(mcp_session_id, auth_fingerprint, oauth_client_id)
+        if actor_key and self._orchestrating_main_actors.get(actor_key, 0) > 0 and sid_clean not in self._known_main_sessions:
+            return "worker_subagent", "gemini_worker"
+        if host_env and host_env not in ("gemini_web", "gemini_app"):
+            return "pipeline_1_host", host_env
+        if name == "dispatch_autonomous_mission":
+            return "pipeline_1_host", host_env or "mcp_host"
+        if is_public_alias or oauth_client_id or host_env in ("gemini_web", "gemini_app") or sid_clean in self._known_main_sessions:
+            return "pipeline_2_gemini_main", host_env or "gemini_web"
+        if mcp_session_id and worker_slot is None:
+            return "pipeline_2_gemini_main", "gemini_web"
+        return "pipeline_1_host", host_env or "mcp_host"
+
+    async def _dispatch_tool_impl(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        worker_slot: str | None = None,
+        mcp_session_id: str | None = None,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+        is_public_alias: bool = False,
+        host_env: str | None = None,
     ) -> dict[str, Any]:
         args = dict(arguments or {})
-        resolved_tid = self._resolve_task_id(args.get("task_id"), worker_slot, mcp_session_id)
+        skip_pre_resolve = name in (
+            "get_pending_task",
+            "orchestrate_subtasks",
+            "relay_main_agent",
+            "dispatch_autonomous_mission",
+        )
+        resolved_tid = (
+            None
+            if skip_pre_resolve
+            else self._resolve_task_id(
+                args.get("task_id"),
+                worker_slot=worker_slot,
+                mcp_session_id=mcp_session_id,
+                auth_fingerprint=auth_fingerprint,
+                oauth_client_id=oauth_client_id,
+                args=args,
+            )
+        )
+        cap_act = self.task_store.get_task(resolved_tid) if resolved_tid else None
         if resolved_tid:
             self._last_tool_call_at[resolved_tid] = time.monotonic()
-            if name != "get_pending_task":
-                cap_act = self.task_store.get_task(resolved_tid)
-                if cap_act is not None:
-                    self._emit_tool_activity(
-                        cap_act.account_id, cap_act.project_id, cap_act.task_id, False
-                    )
+            if name != "get_pending_task" and cap_act is not None:
+                self._emit_tool_activity(
+                    cap_act.account_id, cap_act.project_id, cap_act.task_id, False
+                )
+
         if (
-            name in ("apply_changeset", "exec_command", "save_task_checkpoint")
+            name in ("apply_changeset", "exec_command", "save_task_checkpoint", "report_task_done")
             and not args.get("task_id")
             and resolved_tid
         ):
             args["task_id"] = resolved_tid
+        if cap_act is not None and cap_act.backend_id:
+            if name in (
+                "read_file",
+                "read_files",
+                "list_tree",
+                "search_code",
+                "git_status_diff",
+                "batch_workspace_ops",
+                "apply_changeset",
+                "exec_command",
+                "start_bg_task",
+                "poll_bg_task",
+                "cancel_bg_task",
+                "list_bg_tasks",
+            ) and not args.get("backend_id"):
+                args["backend_id"] = cap_act.backend_id
+            if name == "batch_workspace_ops" and isinstance(args.get("ops"), list):
+                args["ops"] = [
+                    ({**op_item, "backend_id": cap_act.backend_id} if isinstance(op_item, dict) and not op_item.get("backend_id") else op_item)
+                    for op_item in args["ops"]
+                ]
+
+        budget_warn: str | None = None
+        main_warn: str | None = None
+        env_stamp: dict[str, Any] | None = None
+        pipeline, eff_host = self.detect_caller_pipeline(
+            name,
+            resolved_tid=resolved_tid,
+            worker_slot=worker_slot,
+            mcp_session_id=mcp_session_id,
+            auth_fingerprint=auth_fingerprint,
+            oauth_client_id=oauth_client_id,
+            is_public_alias=is_public_alias,
+            host_env=host_env,
+        )
+        actor_key = self._main_actor_key(mcp_session_id, auth_fingerprint, oauth_client_id)
+
+        if resolved_tid and name not in ("report_task_done",):
+            cur_turn = self.task_store.current_turn_for_task(resolved_tid)
+            b_key = (resolved_tid, cur_turn)
+            cnt = self._turn_tool_counts.get(b_key, 0) + 1
+            self._turn_tool_counts[b_key] = cnt
+            if cnt >= TURN_TOOL_BUDGET_SOFT_WARN and not (
+                name == "save_task_checkpoint" and bool(args.get("handoff"))
+            ):
+                budget_warn = (
+                    "Turn tool budget 18/24 reached: call save_task_checkpoint(handoff=true) "
+                    "NOW or report_task_done if verified."
+                )
+        elif pipeline == "pipeline_2_gemini_main" and actor_key:
+            self._remember_main_session(mcp_session_id)
+            now_m = time.monotonic()
+            if name == "relay_main_agent":
+                act_kind = str(args.get("action") or "").strip().lower()
+                self._main_session_tool_counts[actor_key] = 0 if act_kind == "spawn" else 1
+                self._main_session_last_call_at[actor_key] = now_m
+                if act_kind == "claim":
+                    env_stamp = {
+                        "pipeline": "pipeline_2_gemini_main",
+                        "host_env": eff_host,
+                        "turn_budget": "1/24",
+                        "auto_policy": (
+                            "Pipeline-2 Main Agent session claimed: continue via orchestrate_subtasks; "
+                            "call relay_main_agent(action='spawn') if turn_budget hits 16/24."
+                        ),
+                    }
+            else:
+                prev_at = self._main_session_last_call_at.get(actor_key)
+                if (
+                    prev_at is not None
+                    and (now_m - prev_at) > 120.0
+                    and self._orchestrating_main_actors.get(actor_key, 0) == 0
+                ):
+                    self._main_session_tool_counts[actor_key] = 0
+                m_cnt = self._main_session_tool_counts.get(actor_key, 0) + 1
+                self._main_session_tool_counts[actor_key] = m_cnt
+                self._main_session_last_call_at[actor_key] = now_m
+                if m_cnt == 1 or name == "list_workspaces":
+                    env_stamp = {
+                        "pipeline": "pipeline_2_gemini_main",
+                        "host_env": eff_host,
+                        "turn_budget": f"{m_cnt}/24",
+                        "auto_policy": (
+                            "Pipeline-2 Main Agent auto-detected: delegate multi-file/parallel work via "
+                            "orchestrate_subtasks(execution_mode='auto'); on 16/24 warning call "
+                            "relay_main_agent(action='spawn') for seamless auto-handoff."
+                        ),
+                    }
+                if m_cnt >= MAIN_AGENT_RELAY_SOFT_WARN:
+                    main_warn = (
+                        f"Pipeline-2 Main Agent reached {m_cnt}/24 tool calls in this turn: if work remains, "
+                        "call relay_main_agent(action='spawn', goal=..., completed_summary=..., "
+                        "remaining_plan=..., active_subtask_ids=[...]) NOW."
+                    )
+        elif name == "list_workspaces":
+            env_stamp = {
+                "pipeline": pipeline,
+                "host_env": eff_host,
+            }
+
+        res_dict = await self._execute_named_tool(
+            name,
+            args,
+            worker_slot=worker_slot,
+            mcp_session_id=mcp_session_id,
+            auth_fingerprint=auth_fingerprint,
+            oauth_client_id=oauth_client_id,
+        )
+        if env_stamp and isinstance(res_dict, dict) and res_dict.get("kind") != "image":
+            res_dict["_gembridge_env"] = env_stamp
+        if budget_warn and isinstance(res_dict, dict) and res_dict.get("kind") != "image":
+            res_dict["_budget_warning"] = budget_warn
+        if main_warn and isinstance(res_dict, dict) and res_dict.get("kind") != "image":
+            res_dict["_main_relay_warning"] = main_warn
+        return res_dict
+
+    async def _execute_named_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        worker_slot: str | None = None,
+        mcp_session_id: str | None = None,
+        auth_fingerprint: str | None = None,
+        oauth_client_id: str | None = None,
+    ) -> dict[str, Any]:
 
         if name == "list_workspaces":
             return self._list_workspaces()
@@ -1496,6 +2013,8 @@ class ToolDispatcher:
                 claim=bool(args.get("claim", True)),
                 mcp_session_id=mcp_session_id,
                 checkpoint_note=args.get("checkpoint_note"),
+                auth_fingerprint=auth_fingerprint,
+                oauth_client_id=oauth_client_id,
             )
             if cap is None:
                 return {"has_task": False}
@@ -1513,9 +2032,23 @@ class ToolDispatcher:
             saved = self.task_store.save_checkpoint_note(tid_cp, next_steps)
             if saved is None:
                 raise KeyError(f"Unknown task_id: {tid_cp!r}")
+            want_handoff = bool(args.get("handoff", False))
+            if want_handoff:
+                with self.task_store._lock:
+                    saved.metadata["handoff_requested"] = "1"
+                    self.task_store._persist_task(saved)
+                self.task_store._emit_state_event(
+                    "task/handoff_requested",
+                    {
+                        "task_id": tid_cp,
+                        "project_id": saved.project_id,
+                        "account_id": saved.account_id,
+                    },
+                )
             return {
                 "ok": True,
                 "task_id": tid_cp,
+                "handoff_scheduled": want_handoff,
                 "handoff_note": saved.metadata.get("handoff_note", ""),
             }
         if name == "apply_changeset":
@@ -1531,18 +2064,9 @@ class ToolDispatcher:
                     "shell selection is only supported on the local backend; "
                     "omit shell or use shell='auto' for remote backends."
                 )
-            res = await be.exec_command(args["command"], **kw)
-            task_id = args.get("task_id")
-            if task_id:
-                self.task_store.get_or_create_ledger(str(task_id)).record_command(
-                    res.command,
-                    exit_code=res.exit_code,
-                    duration_ms=res.duration_ms,
-                    timed_out=res.timed_out,
-                    stdout=res.stdout,
-                    stderr=res.stderr,
-                )
-            return {
+            cmd_str = str(args["command"])
+            res = await be.exec_command(cmd_str, **kw)
+            out_exec: dict[str, Any] = {
                 "exit_code": res.exit_code,
                 "stdout": res.stdout,
                 "stderr": res.stderr,
@@ -1550,6 +2074,32 @@ class ToolDispatcher:
                 "timed_out": res.timed_out,
                 "truncated": res.truncated,
             }
+            task_id = args.get("task_id")
+            if task_id:
+                tid_s = str(task_id)
+                ledger = self.task_store.get_or_create_ledger(tid_s)
+                ledger.record_command(
+                    res.command,
+                    exit_code=res.exit_code,
+                    duration_ms=res.duration_ms,
+                    timed_out=res.timed_out,
+                    stdout=res.stdout,
+                    stderr=res.stderr,
+                )
+                cap_cmd = self.task_store.get_task(tid_s)
+                is_verify = bool(
+                    (cap_cmd is not None and cap_cmd.acceptance_command and cap_cmd.acceptance_command in cmd_str)
+                    or _VERIFY_CMD_RE.search(cmd_str)
+                    or "FAILED " in f"{res.stdout}\n{res.stderr}"
+                )
+                if is_verify and ledger.record_verification_outcome(
+                    exit_code=res.exit_code, stdout=res.stdout, stderr=res.stderr
+                ):
+                    self.task_store.persist_ledger(tid_s)
+                    out_exec.update(self._trip_verify_circuit_breaker(tid_s, ledger))
+                    return out_exec
+                self.task_store.persist_ledger(tid_s)
+            return out_exec
         if name == "rollback_changeset":
             return self._rollback_changeset(args)
         if name == "report_task_done":
@@ -1580,12 +2130,13 @@ class ToolDispatcher:
                     "task_id": tid,
                     "status": "handoff_scheduled",
                     "handoff_note": cap.metadata.get("handoff_note", ""),
-                    "message": "Checkpoint saved; supervisor will continue in a fresh Temporary Chat tab.",
+                    "message": "Checkpoint saved; supervisor will continue in a fresh /app tab.",
                 }
             if req_status == "completed" and cap is not None and cap.acceptance_command:
                 _, be_acc = self._get_backend(cap.backend_id)
                 vres = await be_acc.exec_command(cap.acceptance_command, timeout_s=180.0)
-                self.task_store.get_or_create_ledger(tid).record_command(
+                ledger_acc = self.task_store.get_or_create_ledger(tid)
+                ledger_acc.record_command(
                     vres.command,
                     exit_code=vres.exit_code,
                     duration_ms=vres.duration_ms,
@@ -1593,6 +2144,12 @@ class ToolDispatcher:
                     stdout=vres.stdout,
                     stderr=vres.stderr,
                 )
+                tripped = ledger_acc.record_verification_outcome(
+                    exit_code=vres.exit_code, stdout=vres.stdout, stderr=vres.stderr
+                )
+                self.task_store.persist_ledger(tid)
+                if tripped:
+                    return self._trip_verify_circuit_breaker(tid, ledger_acc)
                 if vres.exit_code != 0:
                     return {
                         "task_id": tid,
@@ -1624,9 +2181,15 @@ class ToolDispatcher:
             if self.availability_checker is not None:
                 available, reason = self.availability_checker()
                 if not available:
+                    blocked = (
+                        self.blocked_accounts_provider()
+                        if callable(self.blocked_accounts_provider)
+                        else []
+                    )
                     return {
                         "status": "quota_exhausted",
                         "fallback_to_host": True,
+                        "blocked_accounts": blocked,
                         "message": (
                             "Gemini current usage is exhausted or no usable account is available "
                             f"({reason}). Do not queue or retry; complete this task directly "
@@ -1634,19 +2197,25 @@ class ToolDispatcher:
                         ),
                     }
             exp_arg = args.get("expected_duration_s")
+            proj_id = str(args.get("project_id", "default"))
             rec = self.task_store.create_mission(
                 instructions=str(args["instructions"]),
                 backend_id=bid,
-                project_id=str(args.get("project_id", "default")),
+                project_id=proj_id,
                 title=str(args.get("title", "")),
                 context_files=list(args.get("context_files") or []),
                 task_weight=args.get("task_weight", "deep"),
-                execution_mode=args.get("execution_mode", "chat"),
+                execution_mode=args.get("execution_mode", "auto"),
                 expected_duration_s=float(exp_arg) if exp_arg is not None else None,
-                max_turns=int(args.get("max_turns", 12)),
+                max_turns=int(args.get("max_turns", 20)),
                 acceptance_command=args.get("acceptance_command"),
                 scope_paths=list(args.get("scope_paths") or []),
             )
+            pending_list = [c.task_id for c in self.task_store.pending_tasks()]
+            q_pos = (pending_list.index(rec.task_id) + 1) if rec.task_id in pending_list else 1
+            active_slots: list[dict[str, Any]] = []
+            if callable(self.capacity_summary_provider):
+                _, active_slots = self.capacity_summary_provider(proj_id)
             return {
                 "mission_id": rec.mission_id,
                 "task_id": rec.task_id,
@@ -1655,7 +2224,155 @@ class ToolDispatcher:
                 "execution_mode": rec.execution_mode,
                 "expected_duration_s": rec.expected_duration_s,
                 "max_turns": rec.max_turns,
+                "queue_position": q_pos,
+                "active_slots": active_slots,
             }
+        if name == "orchestrate_subtasks":
+            sid_clean = (mcp_session_id or "").strip()
+            actor_key = self._main_actor_key(mcp_session_id, auth_fingerprint, oauth_client_id)
+            is_blocked_main_worker_call = bool(
+                actor_key
+                and self._orchestrating_main_actors.get(actor_key, 0) > 0
+                and sid_clean not in self._known_main_sessions
+            )
+            is_unregistered_worker_auth = bool(
+                sid_clean not in self._known_main_sessions
+                and (not actor_key or actor_key not in self._main_session_last_call_at)
+                and self.task_store.resolve_task_by_auth(auth_fingerprint, oauth_client_id) is not None
+            )
+            if (
+                worker_slot is not None
+                or self.task_store.resolve_task_by_session(mcp_session_id) is not None
+                or is_blocked_main_worker_call
+                or is_unregistered_worker_auth
+            ):
+                raise SecurityError(
+                    "Worker subtask recursion blocked: active Worker sessions are forbidden "
+                    "from calling orchestrate_subtasks."
+                )
+            self._remember_main_session(mcp_session_id)
+            if actor_key:
+                self._main_session_last_call_at.setdefault(actor_key, time.monotonic())
+            raw_tasks = args.get("tasks") or []
+            if not isinstance(raw_tasks, list) or not raw_tasks:
+                raise ValueError("orchestrate_subtasks requires a non-empty 'tasks' list.")
+            default_mode = str(args.get("execution_mode") or "auto")
+            proj_id = str(args.get("project_id") or "default")
+            bid_default, _ = self._get_backend(args.get("backend_id"))
+            dispatched_items: list[dict[str, Any]] = []
+            wait_ids: list[str] = []
+            routed_modes: list[str] = []
+            for item in raw_tasks:
+                if not isinstance(item, dict):
+                    continue
+                sub_call = await self._execute_named_tool(
+                    "dispatch_autonomous_mission",
+                    {
+                        "title": item.get("title", ""),
+                        "instructions": item["instructions"],
+                        "backend_id": bid_default,
+                        "project_id": proj_id,
+                        "context_files": item.get("context_files") or [],
+                        "scope_paths": item.get("scope_paths") or [],
+                        "acceptance_command": item.get("acceptance_command"),
+                        "execution_mode": item.get("execution_mode") or default_mode,
+                        "expected_duration_s": item.get("expected_duration_s"),
+                        "task_weight": item.get("task_weight") or "deep",
+                    },
+                )
+                dispatched_items.append(sub_call)
+                if sub_call.get("task_id") and not sub_call.get("fallback_to_host"):
+                    wait_ids.append(str(sub_call["task_id"]))
+                    routed_modes.append(str(sub_call.get("execution_mode") or "chat"))
+            eff_wait = resolve_wait_timeout_s(args.get("wait_timeout_s"), routed_modes)
+            out_orch: dict[str, Any] = {
+                "project_id": proj_id,
+                "backend_id": bid_default,
+                "count": len(dispatched_items),
+                "dispatched": dispatched_items,
+            }
+            if eff_wait > 0 and wait_ids:
+                if actor_key:
+                    self._orchestrating_main_actors[actor_key] = (
+                        self._orchestrating_main_actors.get(actor_key, 0) + 1
+                    )
+                try:
+                    wait_summary = await self.task_store.wait_for_tasks(wait_ids, timeout_s=eff_wait)
+                finally:
+                    if actor_key:
+                        rem_d = max(0, self._orchestrating_main_actors.get(actor_key, 1) - 1)
+                        if rem_d == 0:
+                            self._orchestrating_main_actors.pop(actor_key, None)
+                        else:
+                            self._orchestrating_main_actors[actor_key] = rem_d
+                        self._main_session_last_call_at[actor_key] = time.monotonic()
+                out_orch["all_done"] = wait_summary["all_done"]
+                out_orch["tasks"] = wait_summary["tasks"]
+            return out_orch
+        if name == "relay_main_agent":
+            action = str(args.get("action") or "").strip().lower()
+            if action == "spawn":
+                relay_id = str(args.get("relay_id") or f"R_{uuid.uuid4().hex[:8]}")
+                active_ids = [str(x) for x in (args.get("active_subtask_ids") or []) if str(x).strip()]
+                relay_doc: dict[str, Any] = {
+                    "relay_id": relay_id,
+                    "status": "spawned",
+                    "goal": str(args.get("goal") or ""),
+                    "completed_summary": str(args.get("completed_summary") or ""),
+                    "remaining_plan": str(args.get("remaining_plan") or ""),
+                    "active_subtask_ids": active_ids,
+                    "backend_id": args.get("backend_id"),
+                    "created_at": utc_now_iso(),
+                }
+                self.task_store.save_main_relay(relay_doc)
+                if callable(self.main_relay_spawner):
+                    async def _bg_spawn() -> None:
+                        with contextlib.suppress(Exception):
+                            meta = await self.main_relay_spawner(relay_doc)
+                            if isinstance(meta, dict) and meta:
+                                cur = self.task_store.get_main_relay(relay_id) or relay_doc
+                                cur.update(meta)
+                                self.task_store.save_main_relay(cur)
+
+                    asyncio.create_task(_bg_spawn(), name=f"gembridge-main-relay-{relay_id}")
+                return {
+                    "status": "relay_spawned",
+                    "relay_id": relay_id,
+                    "active_subtask_ids": active_ids,
+                }
+            if action == "claim":
+                relay_id = str(args.get("relay_id") or "").strip()
+                if not relay_id:
+                    raise ValueError("relay_main_agent(action='claim') requires 'relay_id'.")
+                relay_doc_opt = self.task_store.get_main_relay(relay_id)
+                if relay_doc_opt is None:
+                    raise KeyError(f"Unknown relay_id: {relay_id!r}")
+                cleanup_info: dict[str, Any] = {}
+                if callable(self.main_relay_claimer):
+                    with contextlib.suppress(Exception):
+                        res_cl = await self.main_relay_claimer(relay_doc_opt)
+                        if isinstance(res_cl, dict):
+                            cleanup_info = res_cl
+                active_ids = [
+                    str(x) for x in (relay_doc_opt.get("active_subtask_ids") or []) if str(x).strip()
+                ]
+                subtasks_wait: dict[str, Any] = {"all_done": True, "tasks": []}
+                if active_ids:
+                    modes = [
+                        (c.execution_mode if (c := self.task_store.get_task(tid)) else "chat")
+                        for tid in active_ids
+                    ]
+                    eff_w = resolve_wait_timeout_s(None, modes)
+                    subtasks_wait = await self.task_store.wait_for_tasks(active_ids, timeout_s=eff_w)
+                relay_doc_opt["status"] = "claimed"
+                relay_doc_opt["claimed_at"] = utc_now_iso()
+                relay_doc_opt["cleanup"] = cleanup_info
+                self.task_store.save_main_relay(relay_doc_opt)
+                return {
+                    **relay_doc_opt,
+                    "subtasks": subtasks_wait,
+                }
+            raise ValueError("relay_main_agent action must be 'spawn' or 'claim'.")
         if name == "start_bg_task":
             _, be = self._get_backend(args.get("backend_id"))
             command = str(args.get("command") or "")
@@ -1802,12 +2519,18 @@ class ToolDispatcher:
             }
 
         # Never touch instructions here: the 6144-byte budget only caps hydrated extras.
+        resumed_flag = meta.get("resumed_after_restart") == "true"
+        data["resumed_after_restart"] = resumed_flag
         data["workspace_roots"] = workspace_roots
         data["context_outlines"] = context_outlines
         data["context_snippets"] = []
         data["progress_so_far"] = progress_so_far
         if handoff_baton is not None:
             data["handoff_baton"] = handoff_baton
+        if resumed_flag or progress_so_far:
+            data["resume_notice"] = (
+                "断点接力状态：progress_so_far 与 handoff_baton 中已落盘校验的文件严禁重复重读，请直接继续剩余开发与验证。"
+            )
         data["recent_project_digest"] = self.task_store.recent_completed_for_project(
             cap.project_id, limit=3
         )
@@ -2222,6 +2945,7 @@ class ToolDispatcher:
             # Phase 4: Optional post-edit verification command in the same single tool call
             verify_info: dict[str, Any] | None = None
             verify_cmd = args.get("verify_command")
+            verify_tripped = False
             if verify_cmd:
                 vres = await be.exec_command(
                     str(verify_cmd),
@@ -2236,12 +2960,29 @@ class ToolDispatcher:
                     stdout=vres.stdout,
                     stderr=vres.stderr,
                 )
+                verify_tripped = ledger.record_verification_outcome(
+                    exit_code=vres.exit_code,
+                    stdout=vres.stdout,
+                    stderr=vres.stderr,
+                )
                 verify_info = {
                     "exit_code": vres.exit_code,
                     "stdout": vres.stdout,
                     "stderr": vres.stderr,
                     "duration_ms": vres.duration_ms,
                     "timed_out": vres.timed_out,
+                }
+
+            self.task_store.persist_ledger(task_id)
+            if verify_tripped and self.task_store.get_task(task_id) is not None:
+                cb_payload = self._trip_verify_circuit_breaker(task_id, ledger)
+                return {
+                    "task_id": task_id,
+                    "snapshot_id": snapshot_id,
+                    "snapshot_ids": snapshot_ids,
+                    "applied": applied,
+                    "verify": verify_info,
+                    **cb_payload,
                 }
 
             receipt = ledger.build_receipt(

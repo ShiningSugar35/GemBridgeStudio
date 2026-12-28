@@ -10,7 +10,7 @@ import shutil
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -37,10 +37,12 @@ from gembridge.browser.login_session import AccountLoginManager
 from gembridge.browser.usage import UsageSnapshot
 from gembridge.browser.usage_ops import (
     availability_status,
+    blocked_accounts_report,
     connected_account_count,
     refresh_all_usage,
     refresh_usage,
     slot_is_connected,
+    slot_is_usable,
     slot_quota_action,
     slot_quota_block_reason,
     slot_reserve_limits,
@@ -64,8 +66,10 @@ from gembridge.gateway.scheduler import BackgroundMissionScheduler
 from gembridge.integrations import (
     detect_antigravity_installations,
     export_claude_code_mcp,
+    export_codex_mcp,
     export_cursor_mcp,
     export_generic_mcp,
+    export_opencode_mcp,
     install_antigravity_plugin,
     uninstall_antigravity_plugin,
 )
@@ -86,15 +90,11 @@ class SessionLimitUpdateRequest(BaseModel):
     unlocked: bool
 
 
-class TaskCleanupToggleRequest(BaseModel):
-    auto_delete_task_chats: bool
-
-
 class AccountQuotaReserveRequest(BaseModel):
     reserve_percent: int | None = Field(default=None, ge=0, le=99)
     current_reserve_percent: int | None = Field(default=None, ge=0, le=99)
     weekly_reserve_percent: int | None = Field(default=None, ge=0, le=99)
-    quota_action: Literal["drain", "hard_stop"] | None = None
+    quota_action: str | None = None
 
 
 class AccountCreateRequest(BaseModel):
@@ -853,16 +853,7 @@ def attach_ui(
             "max_concurrent_tabs_per_account": runtime_cfg.max_concurrent_tabs_per_account,
         }
 
-    @router.post("/api/config/task-cleanup")
-    async def api_set_task_cleanup(body: TaskCleanupToggleRequest) -> dict[str, Any]:
-        runtime_cfg.auto_delete_task_chats = bool(body.auto_delete_task_chats)
-        pool.auto_delete_task_chats = runtime_cfg.auto_delete_task_chats
-        _save_cfg()
-        hub.record_event(
-            "config/task_cleanup",
-            {"auto_delete_task_chats": runtime_cfg.auto_delete_task_chats},
-        )
-        return {"auto_delete_task_chats": runtime_cfg.auto_delete_task_chats}
+    # Manual task-cleanup toggle removed: auto_delete_task_chats is permanently active (True).
 
     @router.get("/api/logs")
     async def api_logs(
@@ -1347,14 +1338,13 @@ def attach_ui(
             slot.config.reserve_percent = val
             slot.config.current_reserve_percent = val
             slot.config.weekly_reserve_percent = val
-        if body.quota_action is not None:
-            slot.config.quota_action = body.quota_action
+        slot.config.quota_action = "drain"
         _sync_account_cfg(slot.config)
         cur_res, wk_res = slot_reserve_limits(slot)
-        q_action = slot_quota_action(slot)
-        if (cur_res > 0 or wk_res > 0) and not slot.paused:
+        q_action = "drain"
+        if (cur_res > 0 or wk_res > 0) and not slot.paused and not slot.hibernated:
             with contextlib.suppress(Exception):
-                await refresh_usage(pool, account_id, wake_if_hibernated=True)
+                await refresh_usage(pool, account_id, wake_if_hibernated=False)
             _persist_account_states()
         reason = slot_quota_block_reason(slot)
         hub.record_event(
@@ -1384,31 +1374,6 @@ def attach_ui(
             "quota_block_reason": reason,
             "usage": slot.usage.to_dict() if slot.usage is not None else None,
         }
-
-    @router.post("/api/accounts/{account_id}/cleanup-task-chats")
-    async def api_cleanup_account_task_chats(account_id: str) -> dict[str, Any]:
-        slot = pool.slots.get(account_id)
-        if slot is None:
-            raise HTTPException(status_code=404, detail=f"Account not found: {account_id}")
-        candidates = hub.task_store.list_recorded_chats(account_id)
-        if not candidates:
-            return {"account_id": account_id, "deleted": [], "not_found": [], "errors": []}
-        res = await pool.delete_recorded_chats(
-            account_id,
-            candidates,
-            on_deleted=hub.task_store.mark_chat_deleted,
-            wake_if_hibernated=True,
-        )
-        hub.record_event(
-            "account/task_chats_cleanup",
-            {
-                "account_id": account_id,
-                "deleted_count": len(res.get("deleted") or []),
-                "not_found_count": len(res.get("not_found") or []),
-                "error_count": len(res.get("errors") or []),
-            },
-        )
-        return {"account_id": account_id, **res}
 
     @router.post("/api/accounts")
     async def api_add_account(body: AccountCreateRequest) -> dict[str, Any]:
@@ -1786,14 +1751,35 @@ def attach_ui(
                 plugin_dir=_plugin_path(),
             )
             return {"ok": True, "target": "antigravity", "path": str(rep.plugin_dir)}
+        if body.target == "codex":
+            p = export_codex_mcp(
+                body.project_dir,
+                home_dir=antigravity_home,
+                hub_url=hub_url,
+                hub_key=hub.auth.hub_key,
+            )
+            return {"ok": True, "target": "codex", "path": str(p)}
+        if body.target == "opencode":
+            p = export_opencode_mcp(
+                body.project_dir,
+                home_dir=antigravity_home,
+                hub_url=hub_url,
+                hub_key=hub.auth.hub_key,
+            )
+            return {"ok": True, "target": "opencode", "path": str(p)}
+        if body.target == "claude":
+            p = export_claude_code_mcp(
+                body.project_dir,
+                home_dir=antigravity_home,
+                hub_url=hub_url,
+                hub_key=hub.auth.hub_key,
+            )
+            return {"ok": True, "target": "claude", "path": str(p)}
         if not body.project_dir:
             raise HTTPException(status_code=400, detail="请提供目标项目目录 project_dir。")
         if body.target == "cursor":
             p = export_cursor_mcp(body.project_dir, hub_url=hub_url, hub_key=hub.auth.hub_key)
             return {"ok": True, "target": "cursor", "path": str(p)}
-        if body.target == "claude":
-            p = export_claude_code_mcp(body.project_dir, hub_url=hub_url, hub_key=hub.auth.hub_key)
-            return {"ok": True, "target": "claude", "path": str(p)}
         p = export_generic_mcp(
             body.project_dir,
             filename=body.filename,
@@ -1855,11 +1841,32 @@ def build_full_app(
     """Create the complete single-port GemBridge Studio FastAPI app with active lifespan."""
     res = resolver or BrowserEnvironmentResolver()
     pool = worker_pool or MultiAccountWorkerPool(resolver=res, app_names=[hub.server_name])
+    pool.auto_delete_task_chats = True
     pool.on_chat_recorded = hub.task_store.record_task_chat
-    if config_store is not None:
-        with contextlib.suppress(Exception):
-            pool.auto_delete_task_chats = bool(config_store.load().auto_delete_task_chats)
+    pool.on_chat_deleted = hub.task_store.mark_chat_deleted
+    pool.list_whitelisted_chats = hub.task_store.list_recorded_chats
+    if config_store is not None and hub.auth.store_path is None:
+        hub.auth.attach_store_path(config_store.state_dir / "oauth_state.json")
     hub.dispatcher.availability_checker = lambda: availability_status(pool)
+    hub.dispatcher.blocked_accounts_provider = lambda: blocked_accounts_report(pool)
+
+    def _capacity_summary(project_id: str) -> tuple[int, list[dict[str, Any]]]:
+        counts = hub.task_store.running_task_counts()
+        summary = [
+            {
+                "account_id": aid,
+                "active_tasks": counts.get(aid, 0),
+                "max_tabs": pool.max_concurrent_tabs_per_account,
+                "usable": slot_is_usable(s),
+            }
+            for aid, s in pool.slots.items()
+            if s.config.enabled and not s.paused
+        ]
+        return len(hub.task_store.pending_tasks()), summary
+
+    hub.dispatcher.capacity_summary_provider = _capacity_summary
+    hub.dispatcher.main_relay_spawner = pool.spawn_main_relay_tab
+    hub.dispatcher.main_relay_claimer = pool.claim_main_relay_cleanup
     pool.running_task_provider = hub.task_store.running_tasks
 
     def _record_dispatch_tool_activity(
@@ -1898,24 +1905,7 @@ def build_full_app(
 
             auto_tunnel_task = asyncio.create_task(_auto_tunnel(), name="gembridge-auto-tunnel")
 
-        async def _probe_accounts_missing_email() -> None:
-            from gembridge.browser.usage_ops import refresh_usage
-
-            for aid, slot in list(pool.slots.items()):
-                if slot.config.email or slot.paused:
-                    continue
-                with contextlib.suppress(Exception):
-                    await refresh_usage(pool, aid, wake_if_hibernated=True)
-            persist = getattr(_app.state, "persist_accounts", None)
-            if callable(persist):
-                with contextlib.suppress(Exception):
-                    persist()
-
-        probe_task: asyncio.Task[None] | None = None
-        if any(not s.config.email and not s.paused for s in pool.slots.values()):
-            probe_task = asyncio.create_task(
-                _probe_accounts_missing_email(), name="gembridge-startup-account-probe"
-            )
+        # Startup zero-probe contract: never wake browsers on startup; restore cached usage only.
         try:
             yield
         finally:
@@ -1927,10 +1917,6 @@ def build_full_app(
                 auto_tunnel_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await auto_tunnel_task
-            if probe_task is not None and not probe_task.done():
-                probe_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await probe_task
             if sched is not None:
                 await sched.stop()
             if tunnel_manager is not None:

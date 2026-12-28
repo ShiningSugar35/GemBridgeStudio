@@ -190,24 +190,19 @@ async def test_pool_delete_recorded_chats_and_api_routes(tmp_path: Path) -> None
         enable_scheduler=False,
     )
     with TestClient(app, base_url="http://127.0.0.1:18765", client=("127.0.0.1", 50000)) as client:
-        # Toggle auto_delete_task_chats
-        r = client.post("/api/config/task-cleanup", json={"auto_delete_task_chats": True})
-        assert r.status_code == 200 and r.json()["auto_delete_task_chats"] is True
         assert pool.auto_delete_task_chats is True
+        assert client.post("/api/config/task-cleanup", json={"auto_delete_task_chats": False}).status_code == 404
 
-        # Configure reserve_percent=20 (cap 80%) -> 15% / 25% allowed!
+        client.post("/api/accounts/refresh-usage", json={})
         r2 = client.post("/api/accounts/acct_3/quota-reserve", json={"reserve_percent": 20})
         assert r2.status_code == 200
         assert r2.json()["max_used_percent"] == 80
         assert r2.json()["quota_blocked"] is False
 
-        # Raise reserve_percent=80 (cap 20%) -> weekly 25% >= 20% blocks!
         r_blk = client.post("/api/accounts/acct_3/quota-reserve", json={"reserve_percent": 80})
         assert r_blk.status_code == 200 and r_blk.json()["quota_blocked"] is True
-        # Restore to 20%
         client.post("/api/accounts/acct_3/quota-reserve", json={"reserve_percent": 20})
 
-        # Record 2 terminal chats + 1 invalid ID rejected
         m = hub.task_store.create_mission(instructions="done", backend_id="local")
         hub.task_store.record_task_chat("acct_3", m.task_id, "chat_delete_1")
         hub.task_store.record_task_chat("acct_3", m.task_id, "chat_missing1")
@@ -217,11 +212,14 @@ async def test_pool_delete_recorded_chats_and_api_routes(tmp_path: Path) -> None
         assert accts[0]["pending_cleanup_chats"] == 2
         assert accts[0]["reserve_percent"] == 20
 
-        # Cleanup endpoint deletes ONLY whitelisted IDs
-        r3 = client.post("/api/accounts/acct_3/cleanup-task-chats", json={})
-        assert r3.status_code == 200
-        assert r3.json()["deleted"] == ["chat_delete_1"]
-        assert r3.json()["not_found"] == ["chat_missing1"]
+        res_del = await pool.delete_recorded_chats(
+            "acct_3",
+            hub.task_store.list_recorded_chats("acct_3"),
+            on_deleted=hub.task_store.mark_chat_deleted,
+            wake_if_hibernated=True,
+        )
+        assert res_del["deleted"] == ["chat_delete_1"]
+        assert res_del["not_found"] == ["chat_missing1"]
         assert deleted_calls == ["chat_delete_1", "chat_missing1"]
         assert hub.task_store.list_recorded_chats("acct_3") == []
 
@@ -243,7 +241,6 @@ async def test_model_discovery_prefers_model_name_over_description_line() -> Non
 async def test_split_5h_weekly_reserve_and_drain_vs_hard_stop(tmp_path: Path) -> None:
     from gembridge.browser.pool import RalphLoopSupervisor
     from gembridge.browser.usage_ops import slot_reserve_limits
-    from gembridge.gateway.scheduler import BackgroundMissionScheduler
 
     now_ts = time.time()
     pool = MultiAccountWorkerPool(storage_root=tmp_path / "browser")
@@ -323,21 +320,4 @@ async def test_split_5h_weekly_reserve_and_drain_vs_hard_stop(tmp_path: Path) ->
     assert cap2 is not None and cap2.status == "paused"
     assert r_pause.checkpoints[-1]["action"] == "quota_reserve_drained"
 
-    # hard_stop mode in scheduler pauses running task immediately!
-    root = tmp_path / "ws"
-    root.mkdir()
-    be = LocalBackend([WorkspaceRoot(root_id="main", path=str(root), is_primary=True)])
-    hub = GemBridgeHub(
-        {"local": be},
-        default_backend_id="local",
-        auth=CapabilityAuth(hub_key="k"),
-        state_dir=tmp_path / "state_hs",
-    )
-    m3 = hub.task_store.create_mission(instructions="hard stop me", backend_id="local")
-    hub.task_store.mark_dispatched(m3.task_id, account_id="acct_5h", status="running")
-    sched = BackgroundMissionScheduler(hub, pool)
-    stopped = await sched._enforce_hard_stop_quotas()
-    assert stopped == [m3.task_id]
-    cap3 = hub.task_store.get_task(m3.task_id)
-    assert cap3 is not None and cap3.status == "paused"
-    assert "hard_stop" in cap3.metadata.get("pause_reason", "") or "hard_stop" in str(hub.task_store.get_mission(m3.mission_id))
+    assert a_5h.config.quota_action == "drain"

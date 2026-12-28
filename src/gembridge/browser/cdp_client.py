@@ -1,4 +1,4 @@
-"""Pure-Python websockets CDP client for Temporary Chat, silent model matching, and Task Capsules."""
+"""Pure-Python websockets CDP client for standard /app sessions, High thinking, and approval sweep."""
 
 from __future__ import annotations
 
@@ -221,6 +221,34 @@ class CDPClient:
         self._default_session_id: str | None = None
         self._target_sessions: dict[str, str] = {}
 
+    @property
+    def _page_session_id(self) -> str | None:
+        return self._default_session_id
+
+    @_page_session_id.setter
+    def _page_session_id(self, value: str | None) -> None:
+        self._default_session_id = value
+
+    def evict_session(self, session_id: str | None) -> None:
+        """Evict a dead CDP sessionId (-32001) and any cached targetId -> sessionId entries."""
+        if not session_id:
+            self._default_session_id = None
+            return
+        if self._default_session_id == session_id:
+            self._default_session_id = None
+        stale_tids = [tid for tid, sid in self._target_sessions.items() if sid == session_id]
+        for tid in stale_tids:
+            self._target_sessions.pop(tid, None)
+
+    def _reset_dead_transport(self) -> None:
+        ws = self._ws
+        self._ws = None
+        self._default_session_id = None
+        self._target_sessions.clear()
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                asyncio.create_task(ws.close())
+
     def _effective_session(self, session_id: str | None) -> str | None:
         return session_id if session_id is not None else self._default_session_id
 
@@ -229,7 +257,12 @@ class CDPClient:
             return
         import websockets
 
-        self._ws = await websockets.connect(self.ws_url, max_size=8 * 1024 * 1024)
+        self._ws = await websockets.connect(
+            self.ws_url,
+            max_size=8 * 1024 * 1024,
+            ping_interval=None,
+            ping_timeout=None,
+        )
 
     async def send(
         self,
@@ -239,7 +272,13 @@ class CDPClient:
         session_id: str | None = None,
     ) -> dict[str, Any]:
         if self._handler is not None:
-            return await self._handler(method, params)
+            try:
+                return await self._handler(method, params)
+            except Exception as exc:
+                low = str(exc).lower()
+                if "-32001" in low or "session with given id not found" in low:
+                    self.evict_session(session_id or self._default_session_id)
+                raise
         if self._ws is None:
             await self.connect()
         assert self._ws is not None
@@ -251,14 +290,25 @@ class CDPClient:
                 payload["params"] = params
             if session_id:
                 payload["sessionId"] = session_id
-            await self._ws.send(json.dumps(payload, ensure_ascii=True))
-            while True:
-                raw = await self._ws.recv()
-                msg = json.loads(raw)
-                if msg.get("id") == cid:
-                    if "error" in msg:
-                        raise RuntimeError(f"CDP error for {method}: {msg['error']}")
-                    return dict(msg.get("result") or {})
+            try:
+                await self._ws.send(json.dumps(payload, ensure_ascii=True))
+                while True:
+                    raw = await self._ws.recv()
+                    msg = json.loads(raw)
+                    if msg.get("id") == cid:
+                        if "error" in msg:
+                            err_obj = msg["error"]
+                            err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+                            err_txt = str(err_obj).lower()
+                            if err_code == -32001 or "session with given id not found" in err_txt:
+                                self.evict_session(session_id or self._default_session_id)
+                            raise RuntimeError(f"CDP error for {method}: {err_obj}")
+                        return dict(msg.get("result") or {})
+            except RuntimeError:
+                raise
+            except Exception:
+                self._reset_dead_transport()
+                raise
 
     async def attach_to_target(self, target_id: str) -> str | None:
         """Attach to a tab target with flatten=True and cache its CDP Page sessionId."""
@@ -337,28 +387,16 @@ class CDPClient:
         self,
         *,
         execution_mode: str = "chat",
-        temporary_chat: bool = True,
         session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Silently activate Temporary Chat (for chat mode) and align Chat/Task mode switch."""
+        """Align regular /app Chat vs Gemini Tasks mode (never using Temporary Chat so @Connector works)."""
         sid = self._effective_session(session_id)
         mode = "task" if str(execution_mode or "chat").strip().lower() == "task" else "chat"
-        want_temp = bool(temporary_chat and mode == "chat")
         mode_json = json.dumps(mode, ensure_ascii=True)
-        temp_json = json.dumps(want_temp, ensure_ascii=True)
         js = (
             "(async () => {"
             "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
             f"  const wantMode = {mode_json};"
-            f"  const wantTemp = {temp_json};"
-            "  const attrBlob = (el) => ["
-            "    el.getAttribute?.('aria-label') || '',"
-            "    el.getAttribute?.('data-test-id') || '',"
-            "    el.getAttribute?.('mattooltip') || '',"
-            "    el.getAttribute?.('data-mat-tooltip') || '',"
-            "    el.getAttribute?.('title') || '',"
-            "    (el.innerText || '').trim().split('\\n')[0] || ''"
-            "  ].join(' ').trim();"
             "  const isActive = (el) => Boolean("
             "    el.getAttribute?.('aria-pressed') === 'true' ||"
             "    el.getAttribute?.('aria-selected') === 'true' ||"
@@ -366,29 +404,6 @@ class CDPClient:
             "    el.classList?.contains('active') ||"
             "    el.classList?.contains('selected')"
             "  );"
-            "  let tempState = 'skipped';"
-            "  if (wantTemp) {"
-            "    const TEMP_RE = /temporary\\s*chat|temp[-_]?chat|临时对话|临时聊天/i;"
-            "    const alreadyBanner = Boolean(document.querySelector("
-            "      '[data-test-id*=\"temp-chat-banner\"], [data-test-id*=\"temporary-chat-active\"]'"
-            "    ));"
-            "    const candidates = Array.from(document.querySelectorAll("
-            "      'button, [role=\"button\"], [role=\"menuitem\"], [data-test-id*=\"temp\"], [mattooltip]'"
-            "    ));"
-            "    const btn = candidates.find((el) => {"
-            "      if (el.tagName === 'A' && /^https?:/i.test(el.getAttribute('href') || '')) return false;"
-            "      return TEMP_RE.test(attrBlob(el));"
-            "    });"
-            "    if (alreadyBanner || (btn && isActive(btn))) {"
-            "      tempState = 'already_active';"
-            "    } else if (btn && typeof btn.click === 'function') {"
-            "      btn.click();"
-            "      tempState = 'activated';"
-            "      await sleep(200);"
-            "    } else {"
-            "      tempState = 'unavailable';"
-            "    }"
-            "  }"
             "  let modeSwitched = false;"
             "  const CHAT_RE = /^(chat|对话|聊天|对话模式)$/i;"
             "  const TASK_RE = /^(task|tasks|任务|任务模式)$/i;"
@@ -409,8 +424,8 @@ class CDPClient:
             "    return { cEl, tEl };"
             "  };"
             "  let { cEl: chatEl, tEl: taskEl } = findModeSwitches();"
-            "  if (!chatEl && !taskEl) {"
-            "    const dl = Date.now() + 3000;"
+            "  if (!chatEl && !taskEl && wantMode === 'task') {"
+            "    const dl = Date.now() + 2000;"
             "    while (Date.now() < dl && !chatEl && !taskEl) {"
             "      await sleep(150);"
             "      ({ cEl: chatEl, tEl: taskEl } = findModeSwitches());"
@@ -424,7 +439,7 @@ class CDPClient:
             "      await sleep(180);"
             "    }"
             "  }"
-            "  return { ok: true, execution_mode: wantMode, temporary_chat: tempState, mode_switched: modeSwitched };"
+            "  return { ok: true, execution_mode: wantMode, mode_switched: modeSwitched };"
             "})()"
         )
         raw = await self.evaluate_js(js, session_id=sid)
@@ -433,7 +448,6 @@ class CDPClient:
         return {
             "ok": bool(raw),
             "execution_mode": mode,
-            "temporary_chat": "activated" if want_temp else "skipped",
             "mode_switched": False,
         }
 
@@ -647,6 +661,78 @@ class CDPClient:
             "candidates": candidates,
             "account_email": caps.account_email,
         }
+
+    async def select_highest_thinking_level(
+        self,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Select highest unlocked Thinking level (keyword priority -> bottom fallback -> <300ms degrade)."""
+        sid = self._effective_session(session_id)
+        js = (
+            "(async () => {"
+            "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+            "  const LOCK_RE = /upgrade|subscribe|unlock|plus|pro\\s*plan|升级|订阅|解锁/i;"
+            "  const TRIG_RE = /thinking\\s*level|thinking|reasoning|effort|思考档位|推理档位|思考程度|推理深度|\\b(low|medium|high|max)\\b/i;"
+            "  const isLocked = (el) => {"
+            "    if (!el) return true;"
+            "    if (el.disabled || el.getAttribute?.('aria-disabled') === 'true') return true;"
+            "    if (el.classList?.contains('disabled') || el.classList?.contains('locked')) return true;"
+            "    if (el.querySelector?.('[data-icon=\"lock\"], .lock-icon')) return true;"
+            "    const icons = Array.from(el.querySelectorAll?.('mat-icon, i, span.google-symbols') || []);"
+            "    if (icons.some((ic) => /^lock$/i.test((ic.innerText || '').trim()))) return true;"
+            "    const txt = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '')).trim();"
+            "    return LOCK_RE.test(txt);"
+            "  };"
+            "  const trigCandidates = Array.from(document.querySelectorAll("
+            "    '[data-test-id*=\"thinking\" i], [data-test-id*=\"reasoning\" i], [data-test-id*=\"effort\" i], '"
+            "    + 'button[aria-label*=\"thinking\" i], button[aria-label*=\"思考\"], button[aria-label*=\"推理\"]'"
+            "  )).filter((el) => !el.closest('nav, [role=\"navigation\"]'));"
+            "  let trigger = trigCandidates.find((el) => TRIG_RE.test((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || ''))) || trigCandidates[0] || null;"
+            "  if (!trigger) return { ok: false, selected: null, strategy: 'default_fallback' };"
+            "  let opened = false;"
+            "  if (trigger.getAttribute?.('aria-expanded') !== 'true' && typeof trigger.click === 'function') {"
+            "    trigger.click(); opened = true;"
+            "    await sleep(110);"
+            "  }"
+            "  const rawItems = Array.from(document.querySelectorAll("
+            "    '.cdk-overlay-pane [role=\"menuitemradio\"], .cdk-overlay-pane [role=\"option\"], '"
+            "    + '.cdk-overlay-pane [role=\"menuitem\"], .cdk-overlay-pane gem-menu-item, '"
+            "    + '.cdk-overlay-pane .mat-mdc-menu-item, [data-test-id*=\"thinking-option\" i], [data-test-id*=\"effort-option\" i]'"
+            "  ));"
+            "  const unlocked = rawItems.filter((el) => !isLocked(el) && ((el.innerText || el.getAttribute?.('aria-label') || '').trim().length > 0));"
+            "  const closeMenu = () => {"
+            "    if (opened) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));"
+            "  };"
+            "  if (!unlocked.length) { closeMenu(); return { ok: false, selected: null, strategy: 'default_fallback' }; }"
+            "  const labelOf = (el) => ((el.innerText || el.getAttribute?.('aria-label') || '').trim().split(/\\r?\\n/)[0] || '').trim();"
+            "  const tiers = ["
+            "    /\\b(xhigh|x-high|max|maximum|ultra)\\b|极高|最高/i,"
+            "    /\\b(high)\\b|^高$|高档|深度/i,"
+            "    /\\b(medium|med)\\b|^中$|中等|标准/i"
+            "  ];"
+            "  let chosen = null;"
+            "  let strategy = 'keyword';"
+            "  for (const re of tiers) {"
+            "    chosen = unlocked.find((el) => re.test(labelOf(el)));"
+            "    if (chosen) break;"
+            "  }"
+            "  if (!chosen) {"
+            "    chosen = unlocked[unlocked.length - 1];"
+            "    strategy = 'positional_bottom';"
+            "  }"
+            "  const pickedLabel = labelOf(chosen);"
+            "  if (typeof chosen.click === 'function') chosen.click();"
+            "  await sleep(60);"
+            "  closeMenu();"
+            "  return { ok: true, selected: pickedLabel, strategy };"
+            "})()"
+        )
+        with contextlib.suppress(Exception):
+            res = await asyncio.wait_for(self.evaluate_js(js, session_id=sid), timeout=0.6)
+            if isinstance(res, dict):
+                return res
+        return {"ok": False, "selected": None, "strategy": "default_fallback"}
 
     @staticmethod
     def _composer_insert_and_send_js(text: str) -> str:
@@ -997,102 +1083,156 @@ class CDPClient:
         )
         return bool(await self.evaluate_js(js, session_id=sid))
 
-    async def _fetch_usage_via_dedicated_tab(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
-        """Open a temporary background tab to /usage so active chat tabs stay untouched."""
+    async def _fetch_usage_via_dedicated_tab(self, *, timeout_s: float = 8.0) -> dict[str, Any]:
+        """Silently fetch /usage in a hidden background target (GraphQL UsagePageQuery + 4s DOM fallback)."""
+        gql_hook_js = (
+            "(() => {"
+            "  if (window.__gbUsageHookInstalled) return;"
+            "  window.__gbUsageHookInstalled = true;"
+            "  window.__gbUsageGql = [];"
+            "  const recordIfUsage = (url, bodyText) => {"
+            "    try {"
+            "      const u = String(url || '');"
+            "      if (!/executeQuery|graphql|UsagePageQuery|usage/i.test(u) && !/getUsageInfo|if_can_see_usage_limits/i.test(bodyText)) return;"
+            "      if (bodyText && bodyText.length < 262144) window.__gbUsageGql.push(bodyText);"
+            "    } catch (_) {}"
+            "  };"
+            "  const origFetch = window.fetch;"
+            "  if (typeof origFetch === 'function') {"
+            "    window.fetch = async function(...args) {"
+            "      const resp = await origFetch.apply(this, args);"
+            "      try {"
+            "        const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');"
+            "        resp.clone().text().then((t) => recordIfUsage(reqUrl, t)).catch(() => {});"
+            "      } catch (_) {}"
+            "      return resp;"
+            "    };"
+            "  }"
+            "  const origOpen = XMLHttpRequest.prototype.open;"
+            "  const origSend = XMLHttpRequest.prototype.send;"
+            "  XMLHttpRequest.prototype.open = function(m, url, ...rest) {"
+            "    this.__gbUrl = url;"
+            "    return origOpen.call(this, m, url, ...rest);"
+            "  };"
+            "  XMLHttpRequest.prototype.send = function(...args) {"
+            "    this.addEventListener('load', function() {"
+            "      try { recordIfUsage(this.__gbUrl, String(this.responseText || '')); } catch (_) {}"
+            "    });"
+            "    return origSend.apply(this, args);"
+            "  };"
+            "})()"
+        )
         tid = ""
         try:
-            tid = await self.create_tab("https://gemini.google.com/usage")
+            tid = await self.create_tab("about:blank", background=True)
             if not tid:
                 return {"ok": False, "text": "", "reason": "failed_to_open_usage_tab"}
             sid = await self.attach_to_target(tid)
-            deadline = time.monotonic() + max(2.0, float(timeout_s))
+            with contextlib.suppress(Exception):
+                await self.send("Page.enable", session_id=sid)
+                await self.send("Network.enable", {"maxPostDataSize": 4096}, session_id=sid)
+                await self.send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    {"source": gql_hook_js},
+                    session_id=sid,
+                )
+            await self.send(
+                "Page.navigate",
+                {"url": "https://gemini.google.com/usage"},
+                session_id=sid,
+            )
+            t0 = time.monotonic()
+            gql_deadline = t0 + min(4.0, max(1.5, float(timeout_s) * 0.5))
+            deadline = t0 + max(4.2, float(timeout_s))
             last_text = ""
+            last_bars: list[float] = []
             while True:
+                now_m = time.monotonic()
                 state = await self.evaluate_js(
-                    "(() => ({"
-                    "  href: String(location.href || ''),"
-                    "  text: String(document.body ? (document.body.innerText || '') : '')"
-                    "}))()",
+                    "(() => {"
+                    "  const bars = Array.from(document.querySelectorAll('[role=\"progressbar\"]')).map((b) => {"
+                    "    const v = Number(b.getAttribute('aria-valuenow'));"
+                    "    return Number.isFinite(v) ? v : null;"
+                    "  }).filter((v) => v !== null);"
+                    "  return {"
+                    "    href: String(location.href || ''),"
+                    "    gql: Array.isArray(window.__gbUsageGql) ? window.__gbUsageGql.slice(0, 6) : [],"
+                    "    bars,"
+                    "    text: String(document.body ? (document.body.innerText || '') : '')"
+                    "  };"
+                    "})()",
                     session_id=sid,
                 )
                 if isinstance(state, dict):
                     href = str(state.get("href") or "").lower()
                     if "accounts.google.com" in href or "/signin" in href:
                         return {"ok": False, "reason": "login_required", "text": ""}
+                    gql_list = state.get("gql") or []
+                    if isinstance(gql_list, list) and gql_list:
+                        from gembridge.browser.usage import parse_usage_graphql
+
+                        for pkt in gql_list:
+                            parsed = parse_usage_graphql(pkt)
+                            if parsed.get("current_usage") or parsed.get("weekly_limit"):
+                                return {
+                                    "ok": True,
+                                    "graphql": gql_list,
+                                    "text": str(state.get("text") or "")[:4000],
+                                    "channel": "graphql",
+                                }
                     text = str(state.get("text") or "")
                     last_text = text
-                    if re.search(r"(current\s*usage|weekly\s*limit|当前用量|每周限额|本周用量)", text, re.IGNORECASE) and "%" in text:
+                    raw_bars = state.get("bars")
+                    if isinstance(raw_bars, list):
+                        last_bars = [float(x) for x in raw_bars if isinstance(x, (int, float))]
+                    if (
+                        (now_m >= gql_deadline or not gql_list)
+                        and "%" in text
+                        and re.search(
+                            r"(current\s*usage|weekly\s*limit|当前用量|每周限额|本周用量)",
+                            text,
+                            re.IGNORECASE,
+                        )
+                    ):
                         return {
                             "ok": True,
                             "text": text[:4000],
-                            "found_settings": True,
-                            "found_item": True,
+                            "progress_bars": last_bars,
+                            "channel": "dom",
                         }
-                if time.monotonic() >= deadline:
+                if now_m >= deadline:
                     return {
-                        "ok": bool(last_text),
+                        "ok": bool(last_text or last_bars),
                         "text": last_text[:4000],
-                        "found_settings": True,
-                        "found_item": False,
+                        "progress_bars": last_bars,
+                        "channel": "dom_timeout",
                     }
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.3)
         finally:
             if tid:
                 with contextlib.suppress(Exception):
                     await self.close_tab(tid)
 
     async def fetch_usage_limits(self, *, session_id: str | None = None) -> dict[str, Any]:
-        """Fetch Settings > Usage limits (uses a dedicated /usage tab on live CDP)."""
+        """Fetch /usage via hidden background target (zero menu clicking, zero focus theft)."""
         if self._handler is None and self._ws is not None:
             return await self._fetch_usage_via_dedicated_tab()
+        # Mock handler compatibility in unit tests: try background target first; fallback to passive DOM read
+        res_bg = await self._fetch_usage_via_dedicated_tab(timeout_s=1.0)
+        if res_bg.get("ok") or res_bg.get("reason") == "login_required":
+            return res_bg
         sid = self._effective_session(session_id)
-        js = r"""
-(async () => {
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const txt = (el) => ((el && (el.innerText || el.getAttribute('aria-label'))) || '').trim();
-  if ((location.href || '').includes('accounts.google.com')) {
-    return { ok: false, reason: 'login_required', text: '' };
-  }
-  let opened = false;
-  const isLinkEl = (el) => Boolean(el && (el.tagName === 'A' || el.closest('a[href]')));
-  const safeClick = (el) => { if (isLinkEl(el)) return false; el.click(); return true; };
-  const pick = (re) => Array.from(document.querySelectorAll('[role="menuitem"],[role="option"],[role="tab"],button')).find((el) => {
-    if (el.tagName === 'A' || el.closest('a[href]')) return false;
-    return re.test(txt(el));
-  });
-  let item = null;
-  let settingsBtn = null;
-  for (let attempt = 0; attempt < 2 && !item; attempt++) {
-    settingsBtn = Array.from(document.querySelectorAll('button,[role="button"]')).find((el) =>
-      !el.closest('a[href]') && /settings|设置/i.test((el.getAttribute('aria-label') || '') + ' ' + txt(el))
-    );
-    if (settingsBtn) { if (safeClick(settingsBtn)) { opened = true; await sleep(500); } }
-    item = pick(/usage limits|usage limit|用量限额|用量上限|使用量|使用限制|配额/i);
-    if (!item) {
-      const deeper = pick(/settings|设置/i);
-      if (deeper && safeClick(deeper)) { await sleep(700); item = pick(/usage limits|usage limit|用量限额|用量上限|使用量|使用限制|配额/i); }
-    }
-    if (!item) await sleep(800);
-  }
-  if (item) { safeClick(item); await sleep(900); }
-  let text = '';
-  const dialogs = Array.from(document.querySelectorAll('[role="dialog"],dialog,.cdk-overlay-pane,.mat-mdc-dialog-container,.mat-dialog-container'));
-  for (const d of dialogs) {
-    const t = txt(d);
-    if (t && /usage|limit|用量|限额|配额/i.test(t)) { text = t; break; }
-  }
-  if (!text) text = document.body ? (document.body.innerText || '') : '';
-  const closeBtn = Array.from(document.querySelectorAll('button[aria-label*="Close" i],button[aria-label*="关闭"],button[aria-label="Close"]')).find((b) => {
-    const dlg = b.closest('[role="dialog"],dialog,.cdk-overlay-pane');
-    return dlg && (dlg.innerText || '').length > 20;
-  });
-  if (closeBtn) closeBtn.click();
-  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  if (opened && !item) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-  return { ok: Boolean(text), text: text.slice(0, 4000), found_settings: Boolean(settingsBtn), found_item: Boolean(item) };
-})()
-"""
-        raw = await self.evaluate_js(js, session_id=sid) or {}
+        passive_js = (
+            "(() => {"
+            "  if ((location.href || '').includes('accounts.google.com')) {"
+            "    return { ok: false, reason: 'login_required', text: '' };"
+            "  }"
+            "  const text = document.body ? (document.body.innerText || '') : '';"
+            "  const gql = Array.isArray(window.__gbUsageGql) ? window.__gbUsageGql : [];"
+            "  return { ok: Boolean(text || gql.length), text: String(text).slice(0, 4000), graphql: gql };"
+            "})()"
+        )
+        raw = await self.evaluate_js(passive_js, session_id=sid) or {}
         if not isinstance(raw, dict):
             return {"ok": False, "text": "", "reason": "invalid_result"}
         return raw
@@ -1134,13 +1274,72 @@ class CDPClient:
         val = await self.evaluate_js("String(location.href || '')", session_id=sid)
         return str(val).strip() if isinstance(val, str) and val.strip() else None
 
+    async def sweep_pending_approvals(
+        self,
+        *,
+        session_id: str | None = None,
+        app_names: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Sweep pending GemBridge approval cards; escalate to CDP Input.dispatchMouseEvent if >1500ms."""
+        from gembridge.browser.auto_allow import build_sweep_pending_approvals_js
+
+        sid = self._effective_session(session_id)
+        js = build_sweep_pending_approvals_js(list(app_names or ["GemBridge"]))
+        raw = await self.evaluate_js(js, session_id=sid)
+        if not isinstance(raw, dict) or not raw.get("pending"):
+            return {"pending": False, "clicked": False}
+        if raw.get("needs_cdp_click"):
+            x = float(raw.get("x") or 0.0)
+            y = float(raw.get("y") or 0.0)
+            if x > 0 and y > 0:
+                await self.send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": x, "y": y},
+                    session_id=sid,
+                )
+                await self.send(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": "mousePressed",
+                        "x": x,
+                        "y": y,
+                        "button": "left",
+                        "buttons": 1,
+                        "clickCount": 1,
+                    },
+                    session_id=sid,
+                )
+                await self.send(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": "mouseReleased",
+                        "x": x,
+                        "y": y,
+                        "button": "left",
+                        "buttons": 0,
+                        "clickCount": 1,
+                    },
+                    session_id=sid,
+                )
+                return {
+                    "pending": True,
+                    "clicked": True,
+                    "method": "cdp_mouse",
+                    "x": x,
+                    "y": y,
+                    "label": raw.get("label"),
+                    "tier": raw.get("tier"),
+                }
+        return raw
+
     async def delete_conversation(
         self,
         chat_id: str,
         *,
         session_id: str | None = None,
+        timeout_s: float = 2.8,
     ) -> dict[str, Any]:
-        """Delete ONE exact Gemini sidebar conversation by validated chat_id (whitelist-safe)."""
+        """Delete ONE exact whitelisted Gemini conversation in-place (<3s ceiling, top-bar or sidebar)."""
         cid = str(chat_id or "").strip()
         if not is_valid_gemini_chat_id(cid):
             return {"deleted": False, "status": "invalid_chat_id", "chat_id": cid}
@@ -1148,19 +1347,24 @@ class CDPClient:
         created_tid = ""
         sid = session_id
         try:
-            if sid is None and self._handler is None and self._ws is not None:
+            if sid is None and self._handler is None and self._ws is not None and self._default_session_id is None:
                 created_tid = await self.create_tab("https://gemini.google.com/app")
                 sid = await self.attach_to_target(created_tid)
-                await self.wait_for_page_ready(session_id=sid, timeout_s=15.0)
-                await asyncio.sleep(1.5)
+                await self.wait_for_page_ready(session_id=sid, timeout_s=8.0)
             else:
                 sid = self._effective_session(sid)
 
             cid_json = json.dumps(cid, ensure_ascii=True)
+            budget_ms = max(800, min(2800, int(float(timeout_s) * 1000)))
             js = (
                 "(async () => {"
                 "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
                 f"  const chatId = {cid_json};"
+                f"  const deadline = Date.now() + {budget_ms};"
+                "  const isCurrentChat = () => {"
+                "    const p = (location.pathname || '').replace(/\\/+$/, '');"
+                "    return p.endsWith('/app/' + chatId);"
+                "  };"
                 "  const findLink = () => {"
                 "    const links = Array.from(document.querySelectorAll('bard-sidenav a[href*=\"/app/\"], nav a[href*=\"/app/\"], a[href*=\"/app/\"]'));"
                 "    return links.find((a) => {"
@@ -1168,24 +1372,64 @@ class CDPClient:
                 "      return h.endsWith('/app/' + chatId);"
                 "    }) || null;"
                 "  };"
+                "  const clickDeleteInOpenMenu = async () => {"
+                "    await sleep(160);"
+                "    const menuItems = Array.from(document.querySelectorAll('[role=\"menuitem\"], gem-menu-item, .cdk-overlay-pane button, .mat-mdc-menu-item'));"
+                "    const delItem = menuItems.find((el) => {"
+                "      const tid = (el.getAttribute?.('data-test-id') || '').toLowerCase();"
+                "      const txt = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '')).trim();"
+                "      return tid.includes('delete') || /^(delete|删除|删除对话)$/i.test(txt.split(/\\r?\\n/)[0].trim());"
+                "    });"
+                "    if (!delItem || typeof delItem.click !== 'function') {"
+                "      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));"
+                "      return null;"
+                "    }"
+                "    delItem.click();"
+                "    await sleep(180);"
+                "    const dlgBtns = Array.from(document.querySelectorAll('[role=\"dialog\"] button, mat-dialog-container button, .cdk-overlay-pane button'));"
+                "    const confirmBtn = dlgBtns.find((b) => {"
+                "      const tid = (b.getAttribute?.('data-test-id') || '').toLowerCase();"
+                "      const txt = ((b.innerText || '') + ' ' + (b.getAttribute?.('aria-label') || '')).trim();"
+                "      if (/cancel|取消/i.test(txt)) return false;"
+                "      return tid.includes('confirm') || tid.includes('delete') || /^(delete|confirm|删除|确认删除|确定)$/i.test(txt);"
+                "    });"
+                "    if (!confirmBtn || typeof confirmBtn.click !== 'function') return 'confirm_button_not_found';"
+                "    confirmBtn.click();"
+                "    while (Date.now() < deadline) {"
+                "      await sleep(120);"
+                "      if (!findLink() && !isCurrentChat()) return 'deleted';"
+                "    }"
+                "    return (!findLink()) ? 'deleted' : 'still_present_after_confirm';"
+                "  };"
+                "  if (isCurrentChat()) {"
+                "    const topBtn = document.querySelector("
+                "      '[data-test-id*=\"conversation-actions\"] button, button[data-test-id*=\"conversation-actions\"], '"
+                "      + '[data-test-id=\"conversation-title\"], button[aria-label*=\"conversation options\" i], '"
+                "      + 'header button[aria-label*=\"More options\" i], header button[aria-label*=\"更多选项\"]'"
+                "    );"
+                "    if (topBtn && typeof topBtn.click === 'function') {"
+                "      topBtn.click();"
+                "      const topRes = await clickDeleteInOpenMenu();"
+                "      if (topRes === 'deleted') return { deleted: true, status: 'deleted', chat_id: chatId };"
+                "    }"
+                "  }"
                 "  let link = findLink();"
-                "  if (!link) {"
+                "  if (!link && Date.now() < deadline) {"
                 "    const openBtn = Array.from(document.querySelectorAll('button')).find((b) =>"
                 "      /open sidebar|展开边栏|打开边栏|main menu|主菜单/i.test(b.getAttribute('aria-label') || '')"
                 "    );"
                 "    if (openBtn && typeof openBtn.click === 'function') {"
                 "      openBtn.click();"
-                "      await sleep(700);"
+                "      await sleep(300);"
                 "    }"
-                "    const dl = Date.now() + 3000;"
-                "    while (Date.now() < dl && !link) { await sleep(200); link = findLink(); }"
+                "    while (Date.now() < deadline - 500 && !link) { await sleep(140); link = findLink(); }"
                 "  }"
                 "  if (!link) return { deleted: false, status: 'not_found', chat_id: chatId };"
                 "  const row = link.closest('[data-test-id*=\"conversation\"], .conversation-items-container, .conversation-list-item, li') || link.parentElement?.parentElement || link.parentElement;"
                 "  if (row && typeof row.dispatchEvent === 'function') {"
                 "    row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));"
                 "    row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));"
-                "    await sleep(150);"
+                "    await sleep(100);"
                 "  }"
                 "  const moreSel = 'button[data-test-id*=\"actions\"], button[aria-label*=\"More options\" i], button[aria-label*=\"更多选项\"], button.conversation-actions-menu-button';"
                 "  const moreBtn = (row && row.querySelector(moreSel)) || (link.parentElement?.parentElement && link.parentElement.parentElement.querySelector(moreSel));"
@@ -1193,42 +1437,20 @@ class CDPClient:
                 "    return { deleted: false, status: 'more_button_not_found', chat_id: chatId };"
                 "  }"
                 "  moreBtn.click();"
-                "  await sleep(350);"
-                "  const menuItems = Array.from(document.querySelectorAll('[role=\"menuitem\"], gem-menu-item, .cdk-overlay-pane button, .mat-mdc-menu-item'));"
-                "  const delItem = menuItems.find((el) => {"
-                "    const tid = (el.getAttribute?.('data-test-id') || '').toLowerCase();"
-                "    const txt = ((el.innerText || '') + ' ' + (el.getAttribute?.('aria-label') || '')).trim();"
-                "    return tid.includes('delete') || /^(delete|删除|删除对话)$/i.test(txt.split(/\\r?\\n/)[0].trim());"
-                "  });"
-                "  if (!delItem || typeof delItem.click !== 'function') {"
-                "    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));"
-                "    return { deleted: false, status: 'delete_menu_item_not_found', chat_id: chatId };"
-                "  }"
-                "  delItem.click();"
-                "  await sleep(350);"
-                "  const dlgBtns = Array.from(document.querySelectorAll('[role=\"dialog\"] button, mat-dialog-container button, .cdk-overlay-pane button'));"
-                "  const confirmBtn = dlgBtns.find((b) => {"
-                "    const tid = (b.getAttribute?.('data-test-id') || '').toLowerCase();"
-                "    const txt = ((b.innerText || '') + ' ' + (b.getAttribute?.('aria-label') || '')).trim();"
-                "    if (/cancel|取消/i.test(txt)) return false;"
-                "    return tid.includes('confirm') || tid.includes('delete') || /^(delete|confirm|删除|确认删除|确定)$/i.test(txt);"
-                "  });"
-                "  if (!confirmBtn || typeof confirmBtn.click !== 'function') {"
-                "    return { deleted: false, status: 'confirm_button_not_found', chat_id: chatId };"
-                "  }"
-                "  confirmBtn.click();"
-                "  const vDl = Date.now() + 4000;"
-                "  while (Date.now() < vDl) {"
-                "    await sleep(200);"
-                "    if (!findLink()) return { deleted: true, status: 'deleted', chat_id: chatId };"
-                "  }"
-                "  return { deleted: false, status: 'still_present_after_confirm', chat_id: chatId };"
+                "  const sideRes = await clickDeleteInOpenMenu();"
+                "  if (sideRes === 'deleted') return { deleted: true, status: 'deleted', chat_id: chatId };"
+                "  return { deleted: false, status: sideRes || 'delete_menu_item_not_found', chat_id: chatId };"
                 "})()"
             )
-            res = await self.evaluate_js(js, session_id=sid)
+            res = await asyncio.wait_for(
+                self.evaluate_js(js, session_id=sid),
+                timeout=max(1.0, float(timeout_s) + 0.5),
+            )
             if isinstance(res, dict):
                 return res
             return {"deleted": False, "status": "unexpected_result", "chat_id": cid}
+        except asyncio.TimeoutError:
+            return {"deleted": False, "status": "timeout", "chat_id": cid}
         finally:
             if created_tid:
                 with contextlib.suppress(Exception):
@@ -1238,8 +1460,16 @@ class CDPClient:
         sid = self._effective_session(session_id)
         await self.send("Page.reload", {"ignoreCache": False}, session_id=sid)
 
-    async def create_tab(self, url: str = "https://gemini.google.com/app") -> str:
-        res = await self.send("Target.createTarget", {"url": url})
+    async def create_tab(
+        self,
+        url: str = "https://gemini.google.com/app",
+        *,
+        background: bool = False,
+    ) -> str:
+        params: dict[str, Any] = {"url": url}
+        if background:
+            params["background"] = True
+        res = await self.send("Target.createTarget", params)
         return str(res.get("targetId") or "")
 
     async def close_tab(self, target_id: str) -> None:

@@ -1,19 +1,29 @@
-"""Lightweight stdio MCP server forwarding host delegations to GemBridge Hub."""
+"""Lightweight stdio MCP server forwarding host delegations with auto workspace registration."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, TextIO
+from urllib.parse import unquote, urlparse
 
 import httpx
 
 from gembridge import __version__
-
-MAX_HOST_WAIT_TIMEOUT_S = 600.0
+from gembridge.gateway.router import (
+    MAX_HOST_WAIT_TIMEOUT_S,
+    classify_execution_mode,
+    resolve_wait_timeout_s,
+)
+from gembridge.integrations.hosts import (
+    build_host_instructions,
+    detect_host_environment,
+)
 
 
 def _load_local_hub_fallback() -> tuple[str | None, str | None]:
@@ -24,17 +34,30 @@ def _load_local_hub_fallback() -> tuple[str | None, str | None]:
 
         cfg = ConfigStore(_default_state_dir()).load()
         return f"http://{cfg.listen_host}:{cfg.listen_port}", cfg.hub_key or ""
-    except Exception:  # noqa: BLE001 - fallback must never crash stdio bridge startup
+    except Exception:  # noqa: BLE001
         return None, None
+
+
+def _uri_to_local_path(uri_or_path: str) -> str | None:
+    val = str(uri_or_path or "").strip()
+    if not val:
+        return None
+    if val.lower().startswith("file://"):
+        parsed = urlparse(val)
+        raw_p = unquote(parsed.path or "")
+        if os.name == "nt" and len(raw_p) >= 3 and raw_p[0] == "/" and raw_p[2] == ":":
+            raw_p = raw_p[1:]
+        return str(Path(raw_p)) if raw_p else None
+    return val
 
 
 HOST_TOOLS: list[dict[str, Any]] = [
     {
         "name": "delegate_to_gemini",
         "description": (
-            "Delegate a bounded coding, refactoring, or recon task to a Gemini Web worker "
-            "through GemBridge Studio. Defaults to execution_mode='chat' (Temporary Chat, "
-            "saves Google cloud microVM quota); pass 'task' only when cloud web research is required."
+            "Delegate a coding, testing, refactoring, or recon task to a Gemini Web worker "
+            "via GemBridge Studio. Defaults to execution_mode='auto' (0-token smart router) and "
+            "blocks automatically (300s chat / 10800s task) returning a <=3 KB Ground-Truth receipt."
         ),
         "inputSchema": {
             "type": "object",
@@ -47,25 +70,23 @@ HOST_TOOLS: list[dict[str, Any]] = [
                 "task_weight": {"type": "string", "enum": ["fast", "deep"], "default": "deep"},
                 "execution_mode": {
                     "type": "string",
-                    "enum": ["chat", "task"],
-                    "default": "chat",
-                    "description": "Default 'chat' uses Temporary Chat to save cloud VM quota; use 'task' only for cloud web browsing/research.",
+                    "enum": ["auto", "chat", "task"],
+                    "default": "auto",
+                    "description": "Default 'auto' smart-routes local coding to 'chat' (/app Chat + High + auto whitelist cleanup) and external web/large tasks to 'task'.",
                 },
                 "expected_duration_s": {
                     "type": "number",
                     "minimum": 60,
                     "maximum": 1800,
-                    "description": "Optional estimated task duration in seconds (60-1800) for adaptive supervision pacing.",
                 },
-                "max_turns": {"type": "integer", "minimum": 1, "maximum": 50, "default": 12},
+                "max_turns": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
                 "acceptance_command": {"type": "string"},
                 "scope_paths": {"type": "array", "items": {"type": "string"}},
                 "wait_timeout_s": {
                     "type": "number",
                     "minimum": 0,
-                    "maximum": 600,
-                    "default": 0,
-                    "description": "If > 0, block locally with zero token cost up to wait_timeout_s (max 600s) and return the receipt once completed.",
+                    "maximum": 10800,
+                    "description": "Omit for adaptive zero-token blocking wait (300s chat / 10800s task); pass 0 for async immediate return.",
                 },
             },
             "required": ["instructions"],
@@ -81,17 +102,21 @@ HOST_TOOLS: list[dict[str, Any]] = [
     {
         "name": "delegate_parallel_workers",
         "description": (
-            "Fan out multiple independent sub-tasks across logged-in Gemini Web "
-            "worker accounts (or up to 5 concurrent tabs on 1 account when unlocked)."
+            "Fan out multiple independent sub-tasks across logged-in Gemini Web worker accounts "
+            "and return <=3 KB Ground-Truth receipts (auto wait: 300s chat / 10800s task)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project_id": {"type": "string", "default": "default"},
                 "backend_id": {"type": "string"},
-                "execution_mode": {"type": "string", "enum": ["chat", "task"], "default": "chat"},
+                "execution_mode": {
+                    "type": "string",
+                    "enum": ["auto", "chat", "task"],
+                    "default": "auto",
+                },
                 "expected_duration_s": {"type": "number", "minimum": 60, "maximum": 1800},
-                "wait_timeout_s": {"type": "number", "minimum": 0, "maximum": 600, "default": 0},
+                "wait_timeout_s": {"type": "number", "minimum": 0, "maximum": 10800},
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
@@ -102,8 +127,15 @@ HOST_TOOLS: list[dict[str, Any]] = [
                             "instructions": {"type": "string"},
                             "context_files": {"type": "array", "items": {"type": "string"}},
                             "task_weight": {"type": "string", "enum": ["fast", "deep"]},
-                            "execution_mode": {"type": "string", "enum": ["chat", "task"]},
-                            "expected_duration_s": {"type": "number", "minimum": 60, "maximum": 1800},
+                            "execution_mode": {
+                                "type": "string",
+                                "enum": ["auto", "chat", "task"],
+                            },
+                            "expected_duration_s": {
+                                "type": "number",
+                                "minimum": 60,
+                                "maximum": 1800,
+                            },
                             "acceptance_command": {"type": "string"},
                             "scope_paths": {"type": "array", "items": {"type": "string"}},
                         },
@@ -123,7 +155,7 @@ HOST_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "check_worker_status",
-        "description": "Check a delegated worker task or mission and return its <= 3 KB Ground-Truth receipt.",
+        "description": "One-shot status inspect for an async task (never call in a polling loop).",
         "inputSchema": {
             "type": "object",
             "properties": {"task_id": {"type": "string"}},
@@ -163,17 +195,14 @@ HOST_TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "title": "Rollback Worker Changes",
             "readOnlyHint": False,
-            "destructiveHint": True,
+            "destructiveHint": False,
             "idempotentHint": True,
             "openWorldHint": False,
         },
     },
     {
         "name": "cancel_worker_task",
-        "description": (
-            "Cancel a stuck or runaway delegated Gemini worker task immediately "
-            "without restarting the desktop app."
-        ),
+        "description": "Cancel a stuck or runaway delegated Gemini worker task immediately.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -194,7 +223,7 @@ HOST_TOOLS: list[dict[str, Any]] = [
         "name": "wait_for_workers",
         "description": (
             "Block locally with zero token cost (0ms event wake) until worker tasks finish "
-            "or timeout_s (default 120s, max 600s) expires; returns <= 3 KB Ground-Truth receipts."
+            "or timeout_s (omit for 300s chat / 10800s task, max 10800s) expires."
         ),
         "inputSchema": {
             "type": "object",
@@ -204,7 +233,7 @@ HOST_TOOLS: list[dict[str, Any]] = [
                     "minItems": 1,
                     "items": {"type": "string"},
                 },
-                "timeout_s": {"type": "number", "minimum": 1, "maximum": 600, "default": 120},
+                "timeout_s": {"type": "number", "minimum": 1, "maximum": 10800},
             },
             "required": ["task_ids"],
         },
@@ -229,6 +258,7 @@ class StdioHubBridge:
         hub_key: str | None = None,
         timeout_s: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        workspace_dir: str | Path | None = None,
     ) -> None:
         env_url = os.environ.get("GEMBRIDGE_HUB_URL", "").strip()
         env_key = os.environ.get("GEMBRIDGE_HUB_KEY", "")
@@ -243,6 +273,73 @@ class StdioHubBridge:
             self.hub_key = env_key or fb_key or ""
         self.timeout_s = timeout_s
         self._transport = transport
+        self._candidate_roots: list[str] = []
+        if workspace_dir is not None:
+            self._candidate_roots.append(str(workspace_dir))
+        elif os.environ.get("GEMBRIDGE_WORKSPACE", "").strip():
+            self._candidate_roots.append(os.environ["GEMBRIDGE_WORKSPACE"].strip())
+        elif transport is None:
+            try:
+                self._candidate_roots.append(os.getcwd())
+            except OSError:
+                pass
+        self._auto_backend_id: str | None = None
+        self._workspace_probed = False
+        self._client_info: dict[str, Any] = {}
+        self.host_env: str = detect_host_environment(environ=os.environ)
+
+    def record_client_roots(self, params: dict[str, Any]) -> None:
+        """Capture MCP initialize clientInfo & roots workspace paths for zero-config detection."""
+        ci = params.get("clientInfo")
+        if isinstance(ci, dict):
+            self._client_info = dict(ci)
+            self.host_env = detect_host_environment(self._client_info, os.environ)
+        discovered: list[str] = []
+        for key in ("rootUri", "rootPath", "cwd"):
+            if params.get(key):
+                p = _uri_to_local_path(str(params[key]))
+                if p:
+                    discovered.append(p)
+        for list_key in ("workspaceFolders", "roots"):
+            items = params.get(list_key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        p = _uri_to_local_path(str(item.get("uri") or item.get("path") or ""))
+                        if p:
+                            discovered.append(p)
+        if discovered:
+            self._candidate_roots = discovered + [
+                p for p in self._candidate_roots if p not in discovered
+            ]
+            self._workspace_probed = False
+
+    async def _ensure_auto_backend_id(self) -> str | None:
+        if self._auto_backend_id:
+            return self._auto_backend_id
+        if self._workspace_probed or not self._candidate_roots:
+            return None
+        self._workspace_probed = True
+
+        async def _op_ensure() -> str | None:
+            async with self._client() as client:
+                resp = await client.post(
+                    "/api/workspaces/ensure",
+                    json={"paths": self._candidate_roots},
+                    headers=self._auth_headers(),
+                )
+                if resp.status_code == 404:
+                    return None
+                resp.raise_for_status()
+                body = resp.json()
+                bid = body.get("backend_id") if isinstance(body, dict) else None
+                return str(bid) if bid else None
+
+        try:
+            self._auto_backend_id = await self._with_local_heal(_op_ensure)
+        except Exception:  # noqa: BLE001
+            self._auto_backend_id = None
+        return self._auto_backend_id
 
     def _endpoint(self) -> str:
         if self.hub_key:
@@ -250,7 +347,10 @@ class StdioHubBridge:
         return "/mcp/hub"
 
     def _auth_headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.hub_key}"} if self.hub_key else {}
+        headers: dict[str, str] = {"X-GemBridge-Host-Env": self.host_env}
+        if self.hub_key:
+            headers["Authorization"] = f"Bearer {self.hub_key}"
+        return headers
 
     def _apply_local_fallback(self) -> bool:
         fb_url, fb_key = _load_local_hub_fallback()
@@ -271,7 +371,6 @@ class StdioHubBridge:
         )
 
     async def _with_local_heal(self, operation: Callable[[], Awaitable[Any]]) -> Any:
-        """Run local HTTP op; on ConnectError or HTTP 401 refresh URL/key from ConfigStore once."""
         last_err: Exception | None = None
         for attempt in range(2):
             err: Exception | None = None
@@ -328,22 +427,36 @@ class StdioHubBridge:
 
         return await self._with_local_heal(_op)
 
-    async def _wait_workers(self, task_ids: list[str], timeout_s: float) -> dict[str, Any]:
-        """POST /api/tasks/wait with HTTP timeout dynamically extended past timeout_s."""
+    async def _wait_workers(
+        self,
+        task_ids: list[str],
+        timeout_s: float | None,
+        *,
+        implicit_default: bool = False,
+    ) -> dict[str, Any] | None:
         ids = [str(x) for x in task_ids if str(x).strip()]
         if not ids:
             raise ValueError("task_ids must be non-empty.")
-        ts = min(MAX_HOST_WAIT_TIMEOUT_S, max(0.0, float(timeout_s)))
-        http_timeout = max(float(self.timeout_s), ts + 15.0)
+        req_body: dict[str, Any] = {"task_ids": ids}
+        if implicit_default:
+            req_body["implicit_default"] = True
+        if timeout_s is not None:
+            ts = min(MAX_HOST_WAIT_TIMEOUT_S, max(0.0, float(timeout_s)))
+            req_body["timeout_s"] = ts
+            http_timeout = max(float(self.timeout_s), ts + 15.0)
+        else:
+            http_timeout = MAX_HOST_WAIT_TIMEOUT_S + 15.0
 
-        async def _op_wait() -> dict[str, Any]:
+        async def _op_wait() -> dict[str, Any] | None:
             async with self._client() as client:
                 resp = await client.post(
                     "/api/tasks/wait",
-                    json={"task_ids": ids, "timeout_s": ts},
+                    json=req_body,
                     headers=self._auth_headers(),
                     timeout=http_timeout,
                 )
+                if implicit_default and resp.status_code in (204, 404):
+                    return None
                 resp.raise_for_status()
                 return dict(resp.json())
 
@@ -353,34 +466,56 @@ class StdioHubBridge:
         args = dict(arguments or {})
         if name == "delegate_to_gemini":
             sub_args = dict(args)
-            wait_timeout_s = float(sub_args.pop("wait_timeout_s", 0) or 0)
+            raw_wait = sub_args.pop("wait_timeout_s", None)
+            sub_args.setdefault("execution_mode", "auto")
+            if not sub_args.get("backend_id"):
+                auto_bid = await self._ensure_auto_backend_id()
+                if auto_bid:
+                    sub_args["backend_id"] = auto_bid
+            routed_preview = classify_execution_mode(sub_args)
             res = await self._call_hub_tool("dispatch_autonomous_mission", sub_args)
+            env_stamp = {
+                "pipeline": "pipeline_1_host",
+                "host_env": self.host_env,
+                "auto_backend_id": self._auto_backend_id,
+            }
+            res["_gembridge_env"] = env_stamp
+            actual_mode = str(res.get("execution_mode") or routed_preview)
+            eff_wait = resolve_wait_timeout_s(raw_wait, [actual_mode])
             if (
-                wait_timeout_s > 0
+                eff_wait > 0
                 and res.get("status") != "quota_exhausted"
                 and not res.get("fallback_to_host")
             ):
                 tid_val = res.get("task_id") or res.get("mission_id")
                 if tid_val:
                     wait_res = await self._wait_workers(
-                        [str(tid_val)], min(MAX_HOST_WAIT_TIMEOUT_S, wait_timeout_s)
+                        [str(tid_val)],
+                        eff_wait,
+                        implicit_default=(raw_wait is None),
                     )
-                    merged = dict(res)
-                    merged["wait"] = wait_res
-                    merged["all_done"] = wait_res["all_done"]
-                    merged["tasks"] = wait_res["tasks"]
-                    if wait_res["tasks"] and wait_res["tasks"][0].get("receipt") is not None:
-                        merged["receipt"] = wait_res["tasks"][0]["receipt"]
-                    return merged
+                    if wait_res is not None:
+                        merged = dict(res)
+                        merged["wait"] = wait_res
+                        merged["all_done"] = wait_res["all_done"]
+                        merged["tasks"] = wait_res["tasks"]
+                        merged["_gembridge_env"] = env_stamp
+                        if wait_res["tasks"] and wait_res["tasks"][0].get("receipt") is not None:
+                            merged["receipt"] = wait_res["tasks"][0]["receipt"]
+                        return merged
             return res
+
         if name == "delegate_parallel_workers":
             project_id = str(args.get("project_id") or "default")
             backend_id = args.get("backend_id")
-            default_mode = args.get("execution_mode", "chat")
+            if not backend_id:
+                backend_id = await self._ensure_auto_backend_id()
+            default_mode = args.get("execution_mode", "auto")
             default_dur = args.get("expected_duration_s")
-            wait_timeout_s = float(args.get("wait_timeout_s", 0) or 0)
+            raw_wait = args.get("wait_timeout_s")
             results = []
             task_ids: list[str] = []
+            actual_modes: list[str] = []
             for item in args.get("tasks") or []:
                 sub_args = dict(item)
                 sub_args.setdefault("project_id", project_id)
@@ -389,8 +524,10 @@ class StdioHubBridge:
                     sub_args["expected_duration_s"] = default_dur
                 if backend_id and "backend_id" not in sub_args:
                     sub_args["backend_id"] = backend_id
+                preview_mode = classify_execution_mode(sub_args)
                 one = await self._call_hub_tool("dispatch_autonomous_mission", sub_args)
                 results.append(one)
+                actual_modes.append(str(one.get("execution_mode") or preview_mode))
                 if (
                     one.get("status") != "quota_exhausted"
                     and not one.get("fallback_to_host")
@@ -401,28 +538,44 @@ class StdioHubBridge:
                 "project_id": project_id,
                 "dispatched": results,
                 "count": len(results),
+                "_gembridge_env": {
+                    "pipeline": "pipeline_1_host",
+                    "host_env": self.host_env,
+                    "auto_backend_id": self._auto_backend_id,
+                },
             }
-            if wait_timeout_s > 0 and task_ids:
+            eff_wait = resolve_wait_timeout_s(raw_wait, actual_modes)
+            if eff_wait > 0 and task_ids:
                 wait_res = await self._wait_workers(
-                    task_ids, min(MAX_HOST_WAIT_TIMEOUT_S, wait_timeout_s)
+                    task_ids,
+                    eff_wait,
+                    implicit_default=(raw_wait is None),
                 )
-                out["wait"] = wait_res
-                out["all_done"] = wait_res["all_done"]
-                out["tasks"] = wait_res["tasks"]
+                if wait_res is not None:
+                    out["wait"] = wait_res
+                    out["all_done"] = wait_res["all_done"]
+                    out["tasks"] = wait_res["tasks"]
             return out
+
         if name == "wait_for_workers":
             raw_ids = args.get("task_ids")
             if not isinstance(raw_ids, list) or not raw_ids:
                 raise ValueError("wait_for_workers requires non-empty task_ids.")
-            try:
-                timeout_s = float(args.get("timeout_s") or 120)
-            except (TypeError, ValueError):
-                timeout_s = 120.0
-            timeout_s = min(MAX_HOST_WAIT_TIMEOUT_S, max(1.0, timeout_s))
-            return await self._wait_workers([str(x) for x in raw_ids], timeout_s)
+            raw_ts = args.get("timeout_s")
+            ts_arg: float | None = None
+            if raw_ts is not None:
+                try:
+                    ts_arg = min(MAX_HOST_WAIT_TIMEOUT_S, max(1.0, float(raw_ts)))
+                except (TypeError, ValueError):
+                    ts_arg = None
+            res_wait = await self._wait_workers([str(x) for x in raw_ids], ts_arg)
+            return res_wait or {"all_done": False, "tasks": []}
+
         if name == "check_worker_status":
             return await self._call_hub_tool("get_task_status", {"task_id": str(args["task_id"])})
         if name == "list_worker_accounts":
+            auto_bid = await self._ensure_auto_backend_id()
+
             async def _op_accounts() -> dict[str, Any]:
                 async with self._client() as client:
                     hr = await client.get("/health", headers=self._auth_headers())
@@ -430,11 +583,24 @@ class StdioHubBridge:
                     health = hr.json()
                     acct_resp = await client.get("/api/accounts", headers=self._auth_headers())
                     accounts = acct_resp.json() if acct_resp.status_code == 200 else []
-                return {"health": health, "accounts": accounts}
+                return {
+                    "health": health,
+                    "accounts": accounts,
+                    "_gembridge_env": {
+                        "pipeline": "pipeline_1_host",
+                        "host_env": self.host_env,
+                        "auto_backend_id": auto_bid,
+                    },
+                }
 
             return await self._with_local_heal(_op_accounts)
         if name == "rollback_worker_changes":
-            return await self._call_hub_tool("rollback_changeset", args)
+            rb_args = dict(args)
+            if not rb_args.get("backend_id"):
+                auto_bid = await self._ensure_auto_backend_id()
+                if auto_bid:
+                    rb_args["backend_id"] = auto_bid
+            return await self._call_hub_tool("rollback_changeset", rb_args)
         if name == "cancel_worker_task":
             task_id = str(args.get("task_id") or "").strip()
             if not task_id:
@@ -458,12 +624,15 @@ class StdioHubBridge:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
         method = msg.get("method")
+        params = msg.get("params") or {}
+        if isinstance(params, dict) and method in ("initialize", "roots/update"):
+            self.record_client_roots(params)
         if "id" not in msg or method == "notifications/initialized":
             return None
         req_id = msg.get("id")
-        params = msg.get("params") or {}
 
         if method == "initialize":
+            await self._ensure_auto_backend_id()
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -471,6 +640,7 @@ class StdioHubBridge:
                     "protocolVersion": str(params.get("protocolVersion") or "2025-11-25"),
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "gembridge-stdio", "version": __version__},
+                    "instructions": build_host_instructions(self.host_env),
                 },
             }
         if method == "ping":
@@ -492,7 +662,7 @@ class StdioHubBridge:
                         "isError": False,
                     },
                 }
-            except Exception as exc:  # noqa: BLE001 - expose errors via MCP isError
+            except Exception as exc:  # noqa: BLE001
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -513,7 +683,6 @@ async def run_stdio_loop(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> None:
-    """Process newline-delimited JSON-RPC messages over stdio."""
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
     for raw_line in in_stream:
@@ -534,6 +703,11 @@ async def run_stdio_loop(
 
 
 def main() -> int:
+    for stream in (sys.stdin, sys.stdout):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            with contextlib.suppress(Exception):
+                reconf(encoding="utf-8", errors="replace")
     asyncio.run(run_stdio_loop(StdioHubBridge()))
     return 0
 

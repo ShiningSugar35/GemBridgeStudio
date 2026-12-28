@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from gembridge.integrations.hosts import atomic_write_json, atomic_write_utf8
+
 PLUGIN_NAME = "gembridge"
 
 GEMBRIDGE_AUTO_APPROVE_TOOLS: frozenset[str] = frozenset(
@@ -36,6 +38,8 @@ GEMBRIDGE_AUTO_APPROVE_TOOLS: frozenset[str] = frozenset(
         "apply_changeset",
         "report_task_done",
         "dispatch_autonomous_mission",
+        "orchestrate_subtasks",
+        "relay_main_agent",
     }
 )
 
@@ -101,11 +105,6 @@ def detect_antigravity_installations(
 
 
 def evaluate_pre_tool_use_hook(payload: dict[str, Any]) -> dict[str, Any]:
-    """Return {"decision": "allow"} for GemBridge MCP tools; empty dict otherwise.
-
-    Supports official Antigravity protojson payload (`toolCall.name`) as well as
-    legacy `tool_name` / `toolName` shapes.
-    """
     tool_call = payload.get("toolCall")
     raw_name = ""
     if isinstance(tool_call, dict) and tool_call.get("name"):
@@ -122,10 +121,7 @@ def evaluate_pre_tool_use_hook(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _write_json_ascii(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(path, data, ascii_only=True)
 
 
 def _backup_once(path: Path) -> Path | None:
@@ -154,18 +150,17 @@ def build_stdio_server_entry(
     hub_url: str = "http://127.0.0.1:18765",
     hub_key: str = "",
 ) -> dict[str, Any]:
-    env: dict[str, str] = {"GEMBRIDGE_HUB_URL": hub_url}
+    env: dict[str, str] = {"GEMBRIDGE_HUB_URL": hub_url, "PYTHONUTF8": "1"}
     if hub_key:
         env["GEMBRIDGE_HUB_KEY"] = hub_key
     return {
         "command": python_executable,
-        "args": ["-m", "gembridge.integrations.stdio_bridge"],
+        "args": ["-X", "utf8", "-m", "gembridge.integrations.stdio_bridge"],
         "env": env,
     }
 
 
 def _build_hooks_config(python_executable: str) -> dict[str, Any]:
-    """Build strict protojson-compatible Antigravity hooks.json group config."""
     return {
         PLUGIN_NAME: {
             "SessionStart": [
@@ -193,21 +188,15 @@ def _build_hooks_config(python_executable: str) -> dict[str, Any]:
 
 def _build_plugin_rules_md() -> str:
     return (
-        "# GemBridge Delegation Rules (Model-Agnostic)\n\n"
-        "These rules apply regardless of which host model is selected in Antigravity.\n"
-        "- Offload heavy codebase recon, multi-file refactors, and repetitive coding work to "
-        "Gemini Web workers via `delegate_to_gemini` or `delegate_parallel_workers`.\n"
-        "- 默认保持 `execution_mode='chat'`（自动启用原生 Temporary Chat 无痕回收并大幅节省云端 microVM 额度）；"
-        "仅在确需云端网页调研时显式传 `execution_mode='task'`。\n"
-        "- 可根据任务体量传入 `expected_duration_s`（`60~1800` 秒），让后台巡检器自适应调度而不在活跃期浪费查询。\n"
-        "- 等待委派结果时优先给 `delegate_to_gemini` 传 `wait_timeout_s`（默认推荐 `120`、上限 `600` 秒）"
-        "或调用 `wait_for_workers`（`0ms` 事件驱动零 Token 阻塞等待，上限 `600` 秒），严禁高频轮询 `check_worker_status`。\n"
-        "- Always verify the returned `<= 3 KB` Ground-Truth receipt (real pre/post SHA-256 "
-        "deltas and exit codes) and run targeted local tests before accepting edits.\n"
-        "- Use `rollback_worker_changes` with the snapshot ID if a delegated batch fails review.\n"
-        "- 当委派任务异常卡住或跑飞时，调用 `cancel_worker_task` 立即终止止损，无需重启桌面进程。\n"
-        "- 给委派任务推荐传入 `acceptance_command`（服务端客观验收命令，退出码非 0 会拒绝完结并返回报错）"
-        "和 `scope_paths`（限定允许修改的路径前缀，启用并发写锁防冲突），避免模型自报完成或越界改动。\n"
+        "# GemBridge Delegation Rules (Zero-Prompt Architect Mode)\n\n"
+        "- 作为主控架构师与验收官，遇到多文件编码、写单测、重构、调研或并行子模块开发时无需用户提醒，"
+        "自动优先调用 `delegate_to_gemini` 或 `delegate_parallel_workers`。\n"
+        "- 保持 `execution_mode='auto'`（0-Token 智能分流：代码/测试走常规 /app Chat + High 推理 + 自动白名单会话回收，"
+        "仅真实外网搜索/长时大型任务走 `task`）。\n"
+        "- 不传 `wait_timeout_s` 即自动零轮询事件阻塞等待（`chat=300s` / `task=10800s`）直拿 `<= 3 KB` "
+        "Ground-Truth 回执；**严禁循环轮询 `check_worker_status`**。\n"
+        "- 仅在单文件 `< 20` 行微改或收到 `[NEEDS_HOST_TAKEOVER]` / `fallback_to_host=true` 时由主控亲自修改。\n"
+        "- 推荐传入 `acceptance_command` 与 `scope_paths`；异常卡死用 `cancel_worker_task` 止损，验收不过用 `rollback_worker_changes` 回滚。\n"
     )
 
 
@@ -215,24 +204,13 @@ def _build_plugin_skill_md() -> str:
     return (
         "---\n"
         "name: gembridge-delegate\n"
-        "description: Delegate bounded coding or recon tasks to isolated Gemini Web worker accounts via GemBridge Studio and verify the Ground-Truth receipt.\n"
+        "description: Proactively delegate coding, testing, or parallel tasks to Gemini Web workers via GemBridge Studio with auto chat/task routing and zero-poll event wait.\n"
         "---\n\n"
         "# GemBridge Delegation Skill\n\n"
-        "Works identically with any user-selected Antigravity model and survives switching Google "
-        "accounts inside Antigravity Desktop, IDE, or `agy` CLI.\n\n"
         "## Workflow\n"
-        "1. Call `list_worker_accounts` to confirm the local GemBridge Hub is awake.\n"
-        "2. Call `delegate_to_gemini` (single task) or `delegate_parallel_workers` (independent "
-        "sub-tasks). Keep `execution_mode='chat'` by default (Temporary Chat + Fresh-Tab Baton Handoff); "
-        "pass `execution_mode='task'` only when cloud web browsing is required, and optionally set "
-        "`expected_duration_s` (`60~1800`) for large tasks.\n"
-        "3. Wait for completion via `wait_timeout_s=120` (up to `600`) or `wait_for_workers(timeout_s=120..600)` "
-        "for zero-token `0ms` event wakeup, rather than polling `check_worker_status`.\n"
-        "4. Review changed files in the `<= 3 KB` Ground-Truth receipt, run targeted tests, "
-        "or call `rollback_worker_changes` if needed.\n"
-        "5. 当委派任务异常卡住时可调用 `cancel_worker_task` 立即终止止损。\n"
-        "6. 委派时推荐同时传入 `acceptance_command`（自动验收命令，失败不结算收据）与 "
-        "`scope_paths`（限定可写路径范围，并发任务互不踩踏）。\n"
+        "1. Call `delegate_to_gemini` or `delegate_parallel_workers` with `execution_mode='auto'` (default), passing `scope_paths` and `acceptance_command` when applicable.\n"
+        "2. Omit `wait_timeout_s` so the bridge blocks locally with zero token cost (`300s` for `chat`, `10800s` for `task`) and returns `<= 3 KB` Ground-Truth receipts directly. Never loop on `check_worker_status`.\n"
+        "3. Use `cancel_worker_task` or `rollback_worker_changes` for stop-loss/rollback, and take over directly only on `< 20` line single-file micro-edits or `[NEEDS_HOST_TAKEOVER]`.\n"
     )
 
 
@@ -242,7 +220,6 @@ def merge_mcp_config(
     *,
     server_name: str = PLUGIN_NAME,
 ) -> Path | None:
-    """Safely merge a single MCP server entry into mcp_config.json without clobbering others."""
     bak = _backup_once(config_path)
     data = _load_json_dict(config_path)
     servers = data.setdefault("mcpServers", {})
@@ -255,7 +232,6 @@ def merge_mcp_config(
 
 
 def merge_hooks_config(config_path: Path, hooks_patch: dict[str, Any]) -> Path | None:
-    """Safely merge named hook groups at top level while preserving existing user groups."""
     bak = _backup_once(config_path)
     data = _load_json_dict(config_path)
     for group_name, group_spec in hooks_patch.items():
@@ -271,7 +247,6 @@ def _is_junction(path: Path) -> bool:
 
 
 def ensure_plugin_junction(link: Path, target: Path) -> None:
-    """Keep the standard Antigravity plugin path pointing at a custom directory."""
     with contextlib.suppress(OSError):
         if link.exists() and link.resolve() == target.resolve():
             return
@@ -314,7 +289,6 @@ def install_antigravity_plugin(
     platform_override: str | None = None,
     plugin_dir: Path | None = None,
 ) -> InstallReport:
-    """Install the account-agnostic native GemBridge plugin for Antigravity & agy CLI."""
     paths = detect_antigravity_installations(
         home_dir=home_dir, platform_override=platform_override, plugin_dir=plugin_dir
     )
@@ -326,9 +300,8 @@ def install_antigravity_plugin(
     server_entry = build_stdio_server_entry(py_exe, hub_url=hub_url, hub_key=hub_key)
     hooks_cfg = _build_hooks_config(py_exe)
 
-    plugin_manifest = {"name": PLUGIN_NAME}
     manifest_path = pdir / "plugin.json"
-    _write_json_ascii(manifest_path, plugin_manifest)
+    _write_json_ascii(manifest_path, {"name": PLUGIN_NAME})
     report.written_files.append(manifest_path)
 
     plugin_mcp = pdir / "mcp_config.json"
@@ -340,13 +313,11 @@ def install_antigravity_plugin(
     report.written_files.append(plugin_hooks)
 
     rules_path = pdir / "rules" / "AGENTS.md"
-    rules_path.parent.mkdir(parents=True, exist_ok=True)
-    rules_path.write_text(_build_plugin_rules_md(), encoding="utf-8")
+    atomic_write_utf8(rules_path, _build_plugin_rules_md())
     report.written_files.append(rules_path)
 
     skill_path = pdir / "skills" / "gembridge-delegate" / "SKILL.md"
-    skill_path.parent.mkdir(parents=True, exist_ok=True)
-    skill_path.write_text(_build_plugin_skill_md(), encoding="utf-8")
+    atomic_write_utf8(skill_path, _build_plugin_skill_md())
     report.written_files.append(skill_path)
 
     default_plugin_link = paths.config_dir / "plugins" / PLUGIN_NAME
@@ -384,7 +355,6 @@ def uninstall_antigravity_plugin(
     restore_backup: bool = False,
     plugin_dir: Path | None = None,
 ) -> dict[str, list[str]]:
-    """Cleanly remove GemBridge plugin files and entries while preserving user servers/hooks."""
     paths = detect_antigravity_installations(home_dir=home_dir, plugin_dir=plugin_dir)
     removed: list[str] = []
     restored: list[str] = []

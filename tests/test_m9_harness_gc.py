@@ -126,64 +126,27 @@ global.KeyboardEvent = class {{}};
     out = _run_js_in_node(harness)
     assert out["labels"] == ["Gemini Pro", "Gemini Flash"]
 
-    usage_js = await _capture_cdp_js("fetch_usage_limits", monkeypatch)
-    assert '[role="menuitem"],[role="option"],[role="tab"],button' in usage_js
-    assert ",a" not in usage_js
-    assert "el.tagName === 'A'" in usage_js and "closest('a[href]')" in usage_js
+    from gembridge.browser.usage import build_usage_snapshot_from_raw, parse_usage_graphql
 
-    usage_harness = f"""
-global.setTimeout = (cb) => {{ cb(); return 0; }};
-global.KeyboardEvent = class {{}};
-const state = {{ href: 'https://gemini.google.com/app', clicked: [] }};
-function mk(tag, label, insideA) {{
-  const self = {{
-    tagName: tag,
-    innerText: label,
-    getAttribute: () => label,
-    closest: (sel) => {{
-      if (sel.includes('a[href]')) return insideA ? insideA : null;
-      if (sel.includes('dialog')) return self.innerText.startsWith('Usage limits\\n') ? dialogEl : null;
-      return null;
-    }},
-    click: () => {{ state.clicked.push(label + ':' + tag); }},
-  }};
-  return self;
-}}
-const realLink = mk('A', 'Usage limits', null);
-const linkClick = realLink.click;
-realLink.click = () => {{ state.href = 'https://gemini.google.com/app?navigated=1'; linkClick(); }};
-const nestedBtn = mk('BUTTON', 'Usage limits', realLink);
-const settingsBtn = mk('BUTTON', 'Settings', null);
-const usageBtn = mk('BUTTON', 'Usage limits', null);
-const dialogEl = {{
-  tagName: 'DIV',
-  innerText: 'Usage limits\\n72% used',
-  getAttribute: () => '',
-  closest: () => null,
-}};
-const closeBtn = mk('BUTTON', 'Close', null);
-global.location = state;
-global.document = {{
-  body: {{ innerText: '' }},
-  dispatchEvent: () => {{}},
-  querySelectorAll: (sel) => {{
-    if (sel.includes(',a')) throw new Error('selector queries <a> tag: ' + sel);
-    if (sel.startsWith('[role="menuitem"]')) return [realLink, nestedBtn, usageBtn];
-    if (sel.includes('Close')) return [];
-    if (sel.includes('button,[role="button"]')) return [realLink, settingsBtn];
-    if (sel.includes('dialog')) return [dialogEl];
-    return [];
-  }},
-}};
-(async () => {{
-  const result = await eval({json.dumps(usage_js)});
-  console.log(JSON.stringify({{ result, href: state.href, clicked: state.clicked }}));
-}})();
-"""
-    uout = _run_js_in_node(usage_harness)
-    assert uout["href"] == "https://gemini.google.com/app"
-    assert uout["result"]["ok"] is True and uout["result"]["found_item"] is True
-    assert "Usage limits:BUTTON" in uout["clicked"]
+    gql_dict = parse_usage_graphql(
+        {
+            "data": {
+                "viewer": {
+                    "if_can_see_usage_limits": {
+                        "rpcs": {
+                            "getUsageInfo": {"currentUsagePercent": 72, "weeklyUsagePercent": 35}
+                        }
+                    }
+                }
+            }
+        }
+    )
+    assert gql_dict is not None
+    gql_snap = build_usage_snapshot_from_raw(
+        {"graphql": [json.dumps({"data": {"viewer": {"if_can_see_usage_limits": {"rpcs": {"getUsageInfo": {"currentUsagePercent": 72, "weeklyUsagePercent": 35}}}}}})]}
+    )
+    assert gql_snap.ok is True
+    assert gql_snap.current_usage == "72% used" and gql_snap.weekly_limit == "35% used"
 
 
 async def test_refresh_due_usage_skips_busy_accounts(
@@ -492,13 +455,14 @@ async def test_restart_zombie_repair_and_prune_history(tmp_path: Path) -> None:
     # Simulated process restart: new TaskRuntimeStore over same runs dir
     s2 = TaskRuntimeStore(state_dir=state_dir)
     for m in (s2.get_mission(m_running.mission_id), s2.get_mission(m_pending.mission_id)):
-        assert m is not None and m.status == "failed"
-        assert m.checkpoints[-1]["action"] == "interrupted_by_restart"
+        assert m is not None and m.status == "queued"
+        assert m.checkpoints[-1]["action"] == "resumed_after_restart"
     assert s2.get_task(m_running.task_id) is not None
-    assert s2.get_task(m_running.task_id).status == "failed"
-    assert s2.get_task(m_pending.task_id).status == "failed"
+    assert s2.get_task(m_running.task_id).status == "pending"
+    assert s2.get_task(m_running.task_id).metadata.get("resumed_after_restart") == "true"
+    assert s2.get_task(m_pending.task_id).status == "pending"
     disk_raw = json.loads((runs / f"{m_running.mission_id}.json").read_text(encoding="utf-8"))
-    assert disk_raw["status"] == "failed"
+    assert disk_raw["status"] == "queued"
     assert s2.get_task(m_done.task_id).status == "completed"
     assert s2.get_mission(m_done.mission_id).status == "completed"
 

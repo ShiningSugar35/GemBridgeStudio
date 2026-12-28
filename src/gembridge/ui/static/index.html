@@ -129,7 +129,6 @@
         <div class="form-row">
           <button id="btn-add-acct" class="btn primary">添加账号</button>
           <button id="btn-refresh-usage" class="btn secondary small" type="button">刷新用量</button>
-          <button id="btn-toggle-auto-cleanup" class="btn ghost small" type="button">自动清理旧 Task 会话：关</button>
         </div>
         <div id="accounts-grid" class="grid-cards"></div>
       </div>
@@ -137,13 +136,15 @@
       <div class="card">
         <h2>宿主 Agent 集成</h2>
         <div class="form-row">
-          <button id="btn-install-ag" class="btn primary">一键安装 Antigravity / agy CLI 插件</button>
+          <button id="btn-install-ag" class="btn primary">一键配置 Antigravity / agy</button>
+          <button id="btn-install-codex" class="btn secondary">一键配置 Codex / ChatGPT</button>
+          <button id="btn-export-opencode" class="btn secondary">一键配置 OpenCode</button>
         </div>
         <div class="form-row">
-          <input id="export-dir" type="text" placeholder="Cursor / Claude Code 项目目录" />
+          <input id="export-dir" type="text" placeholder="可选项目目录（留空则配置全局 Claude/OpenCode/Codex；Cursor 需填目录）" />
           <button id="btn-pick-export-dir" class="btn secondary small" type="button">浏览…</button>
-          <button id="btn-export-cursor" class="btn secondary">导出 Cursor</button>
-          <button id="btn-export-claude" class="btn secondary">导出 Claude Code</button>
+          <button id="btn-export-claude" class="btn secondary">配置 Claude Code</button>
+          <button id="btn-export-cursor" class="btn secondary">配置 Cursor</button>
         </div>
         <p id="integrate-result" class="status-line"></p>
       </div>

@@ -5,13 +5,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 BackendKind = Literal["local", "ssh", "wsl", "docker", "peer"]
 PermissionMode = Literal["full_auto", "workspace_only", "read_only"]
 ModelSelectionMode = Literal["auto", "custom"]
-ExecutionMode = Literal["chat", "task"]
-QuotaAction = Literal["drain", "hard_stop"]
+ExecutionMode = Literal["auto", "chat", "task"]
+QuotaAction = Literal["drain"]
 TunnelMode = Literal["cloudflare_quick", "cloudflare_named", "ngrok"]
 TaskStatus = Literal[
     "pending",
@@ -211,7 +211,7 @@ class TaskCapsule(BaseModel):
         return (
             f" 接力继续任务 #{self.task_id}，请先调用 "
             f"get_pending_task(task_id='{self.task_id}') 获取已完成变更账本与剩余目标，"
-            "切勿重复已完成工作，完成后调用 report_task_done"
+            "已落盘无误的文件严禁重复重读，切勿重复已完成工作，完成后调用 report_task_done"
         )
 
     def handoff_trigger(self, app_name: str = "GemBridge") -> str:
@@ -272,6 +272,11 @@ class AccountSlotConfig(BaseModel):
     quota_action: QuotaAction = "drain"
     usage: dict[str, Any] | None = None
 
+    @field_validator("quota_action", mode="before")
+    @classmethod
+    def _coerce_drain(cls, _val: Any) -> QuotaAction:
+        return "drain"
+
 
 class AppConfig(BaseModel):
     """Top-level persistent GemBridge Studio configuration."""
@@ -298,4 +303,9 @@ class AppConfig(BaseModel):
     custom_model_label: str | None = None
     unlock_single_project_session_limit: bool = False
     max_concurrent_tabs_per_account: int = Field(default=5, ge=1, le=10)
-    auto_delete_task_chats: bool = False
+    auto_delete_task_chats: bool = True
+
+    @field_validator("auto_delete_task_chats", mode="before")
+    @classmethod
+    def _force_auto_cleanup(cls, _val: Any) -> bool:
+        return True

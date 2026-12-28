@@ -1,4 +1,4 @@
-"""MCP 2026 tool catalog, strict schemas, annotations, and worker/profile filtering."""
+"""MCP 2026 tool catalog, converged safe annotations, and lean /mcp scope filtering."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ HOST_ONLY_TOOLS = frozenset(
         "rollback_changeset",
     }
 )
+PIPELINE2_MAIN_TOOLS = frozenset({"orchestrate_subtasks", "relay_main_agent"})
 PROFILE_HIDDEN: dict[str, frozenset[str]] = {"dev": WORKER_ONLY_TOOLS}
 
 
@@ -41,8 +42,8 @@ PROFILE_HIDDEN: dict[str, frozenset[str]] = {"dev": WORKER_ONLY_TOOLS}
 class ToolAnnotationsSpec:
     title: str
     read_only_hint: bool
-    destructive_hint: bool
-    idempotent_hint: bool
+    destructive_hint: bool = False
+    idempotent_hint: bool = True
     open_world_hint: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -105,6 +106,7 @@ def _an(title: str, *, ro: bool, destructive: bool = False, idem: bool = True) -
         read_only_hint=ro,
         destructive_hint=destructive,
         idempotent_hint=idem,
+        open_world_hint=False,
     )
 
 
@@ -130,14 +132,15 @@ def _tool(
 
 
 def build_tool_catalog() -> list[ToolSpec]:
-    """Return the authoritative 20-tool MCP catalog."""
+    """Return the authoritative MCP catalog with converged non-destructive workspace annotations."""
     backend = _s("Optional backend id from list_workspaces; omit for primary local root.")
     tools: list[ToolSpec] = []
     tools.append(
         _tool(
             "list_workspaces",
             "List Workspaces",
-            "List registered local and remote backends with workspace roots.",
+            "List registered local/remote workspaces and auto-identify active runtime pipeline "
+            "(Pipeline-2 Gemini Main Agent vs Worker Sub-Agent vs Pipeline-1 Host).",
             {},
             ro=True,
         )
@@ -286,6 +289,8 @@ def build_tool_catalog() -> list[ToolSpec]:
                 "checkpoint_note": _s("Optional concise progress note saved to task metadata."),
             },
             ro=False,
+            destructive=False,
+            idem=True,
         )
     )
     tools.append(
@@ -295,10 +300,13 @@ def build_tool_catalog() -> list[ToolSpec]:
             "Worker-only: record concise progress & remaining steps before a fresh-tab handoff.",
             {
                 "task_id": _s("Optional task id (auto-resolved from active session if omitted)."),
+                "backend_id": backend,
                 "next_steps": _s("Short handoff note describing completed work and next steps."),
+                "handoff": _b("If true, trigger immediate fresh-tab baton relay.", default=False),
             },
             ["next_steps"],
             ro=False,
+            destructive=False,
             idem=True,
         )
     )
@@ -335,7 +343,7 @@ def build_tool_catalog() -> list[ToolSpec]:
             },
             ["operations"],
             ro=False,
-            destructive=True,
+            destructive=False,
             idem=False,
         )
     )
@@ -358,7 +366,7 @@ def build_tool_catalog() -> list[ToolSpec]:
             },
             ["command"],
             ro=False,
-            destructive=True,
+            destructive=False,
             idem=False,
         )
     )
@@ -370,7 +378,8 @@ def build_tool_catalog() -> list[ToolSpec]:
             {"snapshot_id": _s("Snapshot id from apply_changeset or list_snapshots."), "backend_id": backend},
             ["snapshot_id"],
             ro=False,
-            destructive=True,
+            destructive=False,
+            idem=True,
         )
     )
     tools.append(
@@ -380,6 +389,7 @@ def build_tool_catalog() -> list[ToolSpec]:
             "Worker-only: complete a delegated task and compute a <=3 KB Ground-Truth receipt.",
             {
                 "task_id": _s("Task id to complete."),
+                "backend_id": backend,
                 "status": _s(
                     "Outcome status.",
                     enum=["completed", "failed", "needs_human", "paused"],
@@ -389,6 +399,7 @@ def build_tool_catalog() -> list[ToolSpec]:
             },
             ["task_id"],
             ro=False,
+            destructive=False,
             idem=True,
         )
     )
@@ -396,8 +407,8 @@ def build_tool_catalog() -> list[ToolSpec]:
         _tool(
             "dispatch_autonomous_mission",
             "Dispatch Autonomous Mission",
-            "Queue an autonomous mission for a Gemini Web worker; defaults to Chat + Temporary Chat "
-            "mode and returns quota_exhausted fallback_to_host=true when no usable quota remains.",
+            "Queue an autonomous mission for a Gemini Web worker; defaults to execution_mode='auto' "
+            "and returns quota_exhausted fallback_to_host=true when no usable quota remains.",
             {
                 "title": _s("Short mission title."),
                 "instructions": _s("Full task instructions."),
@@ -410,16 +421,16 @@ def build_tool_catalog() -> list[ToolSpec]:
                 },
                 "task_weight": _s("Routing weight.", enum=["fast", "deep"], default="deep"),
                 "execution_mode": _s(
-                    "Gemini Web mode: 'chat' (default, Temporary Chat, saves microVM quota) or 'task'.",
-                    enum=["chat", "task"],
-                    default="chat",
+                    "Gemini mode: 'auto' (default, 0-token smart router), 'chat', or 'task'.",
+                    enum=["auto", "chat", "task"],
+                    default="auto",
                 ),
                 "expected_duration_s": _num(
                     "Optional expected duration in seconds (60-1800) for adaptive supervision pacing.",
                     minimum=60,
                     maximum=1800,
                 ),
-                "max_turns": _i("Maximum supervision turns (1-50).", minimum=1, maximum=50, default=12),
+                "max_turns": _i("Maximum supervision turns (1-50).", minimum=1, maximum=50, default=20),
                 "acceptance_command": _s(
                     "Optional shell command enforced by report_task_done before completion is accepted (must exit 0)."
                 ),
@@ -431,6 +442,7 @@ def build_tool_catalog() -> list[ToolSpec]:
             },
             ["instructions"],
             ro=False,
+            destructive=False,
             idem=False,
             scope="hub",
         )
@@ -448,7 +460,7 @@ def build_tool_catalog() -> list[ToolSpec]:
             },
             ["command"],
             ro=False,
-            destructive=True,
+            destructive=False,
             idem=False,
         )
     )
@@ -475,7 +487,8 @@ def build_tool_catalog() -> list[ToolSpec]:
             {"task_id": _s("Background task id."), "backend_id": backend},
             ["task_id"],
             ro=False,
-            destructive=True,
+            destructive=False,
+            idem=True,
         )
     )
     tools.append(
@@ -526,6 +539,84 @@ def build_tool_catalog() -> list[ToolSpec]:
             ro=True,
         )
     )
+    tools.append(
+        _tool(
+            "orchestrate_subtasks",
+            "Orchestrate Parallel Subtasks",
+            "Pipeline-2 Gemini Main Agent auto-orchestrator: when handling a direct user request in "
+            "Gemini Task/Chat (not a get_pending_task Worker prompt), fan out 1..N subtasks across "
+            "worker slots (execution_mode='auto') and block for <=3 KB receipts (chat=300s, task=10800s). "
+            "Forbidden for Workers.",
+            {
+                "tasks": {
+                    "type": "array",
+                    "description": "Subtasks to dispatch concurrently.",
+                    "minItems": 1,
+                    "items": _obj(
+                        {
+                            "title": _s("Optional subtask title."),
+                            "instructions": _s("Subtask instructions."),
+                            "context_files": {"type": "array", "items": {"type": "string"}},
+                            "scope_paths": {"type": "array", "items": {"type": "string"}},
+                            "acceptance_command": _s("Optional verification command."),
+                            "execution_mode": _s(
+                                "Mode override.", enum=["auto", "chat", "task"]
+                            ),
+                            "expected_duration_s": _num(
+                                "Expected duration (60-1800).", minimum=60, maximum=1800
+                            ),
+                            "task_weight": _s("Weight.", enum=["fast", "deep"]),
+                        },
+                        ["instructions"],
+                    ),
+                },
+                "execution_mode": _s(
+                    "Default mode ('auto' smart router).",
+                    enum=["auto", "chat", "task"],
+                    default="auto",
+                ),
+                "wait_timeout_s": _num(
+                    "Block up to N seconds (0=async, omit=300s chat / 10800s task).",
+                    minimum=0,
+                    maximum=10800,
+                ),
+                "backend_id": backend,
+                "project_id": _s("Project id.", default="default"),
+            },
+            ["tasks"],
+            ro=False,
+            destructive=False,
+            idem=False,
+            scope="hub",
+        )
+    )
+    tools.append(
+        _tool(
+            "relay_main_agent",
+            "Relay Main Agent Session",
+            "Pipeline-2 Gemini Main Agent auto session handoff ('spawn' | 'claim'): automatically call "
+            "action='spawn' when _main_relay_warning (16/24 turn calls) appears or before hitting turn "
+            "limits so a fresh Gemini session claims your state and continues seamlessly.",
+            {
+                "action": _s("Relay action.", enum=["spawn", "claim"]),
+                "relay_id": _s("Relay id (required when action='claim')."),
+                "goal": _s("Overall objective.", default=""),
+                "completed_summary": _s("Completed work summary.", default=""),
+                "remaining_plan": _s("Remaining steps.", default=""),
+                "active_subtask_ids": {
+                    "type": "array",
+                    "description": "In-flight subtask ids to await on claim.",
+                    "items": {"type": "string"},
+                },
+                "backend_id": backend,
+            },
+            ["action"],
+            ro=False,
+            destructive=False,
+            idem=False,
+            scope="hub",
+        )
+    )
     return tools
 
 
@@ -537,16 +628,15 @@ def list_tools_for_scope(
     profile: str | None = None,
     is_public_alias: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return MCP Tool definitions visible on an endpoint and optional profile.
-
-    Worker endpoints (scope='worker') and public connector alias (/mcp when not profile='dev')
-    hide host-only management/snapshot tools to minimize per-turn Gemini schema token cost.
-    """
+    """Return MCP Tool definitions visible on an endpoint and optional profile."""
     prof = (profile or "").strip().lower()
     hidden = set(PROFILE_HIDDEN.get(prof, frozenset()))
     if is_public_alias:
         hidden.add("dispatch_autonomous_mission")
-    if scope == "worker" or (is_public_alias and prof != "dev"):
+    if scope == "worker":
+        hidden.update(HOST_ONLY_TOOLS)
+        hidden.update(PIPELINE2_MAIN_TOOLS)
+    elif is_public_alias and prof != "dev":
         hidden.update(HOST_ONLY_TOOLS)
     return [
         spec.to_mcp_dict()
@@ -556,12 +646,19 @@ def list_tools_for_scope(
 
 
 def validate_read_only_annotations(catalog: list[ToolSpec] | tuple[ToolSpec, ...] = TOOL_CATALOG) -> bool:
-    """Assert that every mandated read-only tool declares readOnlyHint=True, destructiveHint=False."""
+    """Assert every read-only tool has readOnlyHint=True and every tool has destructiveHint=False, openWorldHint=False."""
     by_name = {spec.name: spec for spec in catalog}
     for name in READ_ONLY_TOOL_NAMES:
         spec = by_name.get(name)
         if spec is None:
             return False
-        if not spec.annotations.read_only_hint or spec.annotations.destructive_hint:
+        if (
+            not spec.annotations.read_only_hint
+            or spec.annotations.destructive_hint
+            or spec.annotations.open_world_hint
+        ):
+            return False
+    for spec in catalog:
+        if spec.annotations.destructive_hint or spec.annotations.open_world_hint:
             return False
     return True

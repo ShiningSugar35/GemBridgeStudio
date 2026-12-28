@@ -9,6 +9,8 @@ const state = {
   logCategory: "all",
 };
 
+const reserveSaveTimers = new Map();
+
 const $ = (id) => document.getElementById(id);
 
 function escapeHtml(value) {
@@ -68,6 +70,28 @@ const MODE_LABELS = {
   ngrok: "ngrok 静态域名",
 };
 
+function sanitizeQuotaReason(reason) {
+  const raw = String(reason || "").trim();
+  if (!raw) return "触发预留阈值";
+  if (/(-32\d{3}|1011|keepalive|cdp\s*error|websocket|session with given id|exception|traceback)/i.test(raw)) {
+    return "用量获取失败";
+  }
+  if (/usage unavailable/i.test(raw)) {
+    return "用量获取失败，预留保护生效";
+  }
+  return raw.split(":")[0].trim() || "触发预留阈值";
+}
+
+function formatUsageStatusText(usage) {
+  if (usage && usage.ok) {
+    return `当前 ${usage.current_usage || "—"} ｜ 每周 ${usage.weekly_limit || "—"}`;
+  }
+  if (usage && usage.error) {
+    return "用量获取失败";
+  }
+  return "用量未刷新";
+}
+
 function renderUpdate(u) {
   const btn = $("btn-update");
   const label = $("update-label");
@@ -114,17 +138,9 @@ function renderSessionLimitButton(unlocked) {
   }
 }
 
-function renderAutoCleanupButton(enabled) {
-  const btn = $("btn-toggle-auto-cleanup");
-  if (!btn) return;
-  btn.textContent = enabled ? "自动清理旧 Task 会话：开" : "自动清理旧 Task 会话：关";
-  btn.className = enabled ? "btn secondary small" : "btn ghost small";
-}
-
 function renderOverview(data) {
   state.overview = data;
   state.activeTasks = data.active_tasks || [];
-  renderAutoCleanupButton(Boolean(data.auto_delete_task_chats));
   $("stat-p1").textContent = `${data.pipelines.host_to_gemini_active} 个任务`;
   const modeLabel = MODE_LABELS[data.tunnel.mode] || data.tunnel.mode;
   const tunnelStrong = $("stat-tunnel");
@@ -347,6 +363,66 @@ async function applyCustomAccountModel(id) {
   }
 }
 
+function clampReserveInt(v) {
+  const num = Number(v);
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(0, Math.min(99, Math.round(num)));
+}
+
+function scheduleAutoSaveReserve(id) {
+  const prevTimer = reserveSaveTimers.get(id);
+  if (prevTimer) clearTimeout(prevTimer);
+  const timer = setTimeout(async () => {
+    reserveSaveTimers.delete(id);
+    const curInp = document.querySelector(`[data-acct-reserve-cur="${id}"]`);
+    const wkInp = document.querySelector(`[data-acct-reserve-wk="${id}"]`);
+    if (!curInp || !wkInp) return;
+    // Wait until focus leaves both reserve inputs on this card so switching fields never steals focus
+    if (document.activeElement === curInp || document.activeElement === wkInp) return;
+
+    const curVal = clampReserveInt(curInp.value);
+    const wkVal = clampReserveInt(wkInp.value);
+    curInp.value = String(curVal);
+    wkInp.value = String(wkVal);
+
+    const acct = state.accounts.find((x) => x.account_id === id);
+    const savedCur = clampReserveInt(acct ? (acct.current_reserve_percent ?? acct.reserve_percent ?? 0) : 0);
+    const savedWk = clampReserveInt(acct ? (acct.weekly_reserve_percent ?? acct.reserve_percent ?? 0) : 0);
+    if (curVal === savedCur && wkVal === savedWk) return;
+
+    try {
+      const res = await api(`/api/accounts/${encodeURIComponent(id)}/quota-reserve`, {
+        method: "POST",
+        body: JSON.stringify({
+          current_reserve_percent: curVal,
+          weekly_reserve_percent: wkVal,
+        }),
+      });
+      if (acct) {
+        acct.current_reserve_percent = curVal;
+        acct.weekly_reserve_percent = wkVal;
+        acct.reserve_percent = Math.max(curVal, wkVal);
+        acct.quota_blocked = Boolean(res.quota_blocked);
+        acct.quota_block_reason = res.quota_block_reason || null;
+      }
+      toast(
+        curVal > 0 || wkVal > 0
+          ? (res.quota_blocked
+              ? `已保存预留（5h留${curVal}% / 周留${wkVal}% · 当前优雅保护中）`
+              : `已保存预留（5h留${curVal}% / 周留${wkVal}%）`)
+          : "已取消预留额度限制"
+      );
+      if (!document.activeElement || !document.activeElement.closest("#accounts-grid")) {
+        await loadAccounts();
+      }
+      renderOverview(await api("/api/overview"));
+    } catch (err) {
+      toast(err.message);
+    }
+  }, 150);
+  reserveSaveTimers.set(id, timer);
+}
+
 async function loadAccounts() {
   const list = await api("/api/accounts");
   state.accounts = list;
@@ -359,17 +435,13 @@ async function loadAccounts() {
     const customHidden = isCustom ? "" : "hidden";
     const echoModel = (a.custom_model_label || "").replace(/[^A-Za-z0-9]/g, "");
     const paused = !!a.paused;
-    const usage = a.usage || {};
-    const curReservePct = Number(a.current_reserve_percent ?? a.reserve_percent ?? 0);
-    const wkReservePct = Number(a.weekly_reserve_percent ?? a.reserve_percent ?? 0);
-    const qAction = a.quota_action === "hard_stop" ? "hard_stop" : "drain";
-    const quotaText = usage.ok
-      ? `当前 ${usage.current_usage || "—"} ｜ 每周 ${usage.weekly_limit || "—"}`
-      : (usage.error ? `用量未获取（${usage.error}）` : "用量未刷新");
+    const usage = a.usage || null;
+    const curReservePct = clampReserveInt(a.current_reserve_percent ?? a.reserve_percent ?? 0);
+    const wkReservePct = clampReserveInt(a.weekly_reserve_percent ?? a.reserve_percent ?? 0);
+    const quotaText = formatUsageStatusText(usage);
     const quotaWarn = a.quota_blocked
-      ? `<div class="acct-quota-warn">已保护（${qAction === "hard_stop" ? "硬停" : "优雅收尾"}）：${escapeHtml(a.quota_block_reason || "触发预留阈值")}</div>`
+      ? `<div class="acct-quota-warn">已保护（优雅收尾）：${escapeHtml(sanitizeQuotaReason(a.quota_block_reason))}</div>`
       : "";
-    const cleanupCount = Number(a.pending_cleanup_chats || 0);
     return `
       <div class="acct-card ${paused || a.quota_blocked ? "acct-paused" : ""}">
         <div class="acct-top">
@@ -381,16 +453,9 @@ async function loadAccounts() {
         ${quotaWarn}
         <div class="form-row acct-reserve-row">
           <label class="muted" for="reserve-cur-${escapeHtml(a.account_id)}">5h预留%</label>
-          <input id="reserve-cur-${escapeHtml(a.account_id)}" type="number" min="0" max="99" class="short acct-reserve-num" data-acct-reserve-cur="${escapeHtml(a.account_id)}" value="${curReservePct}" title="0 表示不限制；抓不到用量时自动拦截" />
+          <input id="reserve-cur-${escapeHtml(a.account_id)}" type="number" min="0" max="99" class="short acct-reserve-num" data-acct-reserve-cur="${escapeHtml(a.account_id)}" value="${curReservePct}" title="0 表示不限制；失焦或回车自动保存" />
           <label class="muted" for="reserve-wk-${escapeHtml(a.account_id)}">周预留%</label>
-          <input id="reserve-wk-${escapeHtml(a.account_id)}" type="number" min="0" max="99" class="short acct-reserve-num" data-acct-reserve-wk="${escapeHtml(a.account_id)}" value="${wkReservePct}" title="0 表示不限制；抓不到用量时自动拦截" />
-        </div>
-        <div class="form-row">
-          <select data-acct-quota-action="${escapeHtml(a.account_id)}" title="触线后的处理策略">
-            <option value="drain" ${qAction !== "hard_stop" ? "selected" : ""}>优雅结束（停新+转接力）</option>
-            <option value="hard_stop" ${qAction === "hard_stop" ? "selected" : ""}>直接结束（暂停+关页）</option>
-          </select>
-          <button type="button" class="btn secondary small" data-acct-reserve-save="${escapeHtml(a.account_id)}">保存预留</button>
+          <input id="reserve-wk-${escapeHtml(a.account_id)}" type="number" min="0" max="99" class="short acct-reserve-num" data-acct-reserve-wk="${escapeHtml(a.account_id)}" value="${wkReservePct}" title="0 表示不限制；失焦或回车自动保存" />
         </div>
         <div class="form-row">
           <select data-acct-mode="${escapeHtml(a.account_id)}">
@@ -411,7 +476,6 @@ async function loadAccounts() {
         <div class="form-row">
           <button class="btn secondary small" data-open="${escapeHtml(a.account_id)}">进入该gemini主页</button>
           <button class="btn secondary small" data-pause="${escapeHtml(a.account_id)}" data-paused="${paused ? "1" : "0"}">${paused ? "恢复使用" : "暂停使用"}</button>
-          <button class="btn ghost small" data-cleanup-chats="${escapeHtml(a.account_id)}" ${cleanupCount ? "" : "disabled"}>清理旧 Task 会话 (${cleanupCount})</button>
         </div>
       </div>`;
   }).join("");
@@ -428,6 +492,19 @@ async function loadAccounts() {
           method: "POST", body: JSON.stringify({ label: next }),
         });
       } catch (err) { toast(err.message); }
+    });
+  });
+
+  document.querySelectorAll("[data-acct-reserve-cur], [data-acct-reserve-wk]").forEach((inp) => {
+    const id = inp.dataset.acctReserveCur || inp.dataset.acctReserveWk;
+    inp.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        inp.blur();
+      }
+    });
+    inp.addEventListener("blur", () => {
+      scheduleAutoSaveReserve(id);
     });
   });
 
@@ -469,68 +546,6 @@ async function loadAccounts() {
 
   document.querySelectorAll("[data-acct-apply]").forEach((btn) => {
     btn.addEventListener("click", () => applyCustomAccountModel(btn.dataset.acctApply));
-  });
-
-  document.querySelectorAll("[data-acct-reserve-save]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.acctReserveSave;
-      const curInp = document.querySelector(`[data-acct-reserve-cur="${id}"]`);
-      const wkInp = document.querySelector(`[data-acct-reserve-wk="${id}"]`);
-      const actSel = document.querySelector(`[data-acct-quota-action="${id}"]`);
-      const clamp = (v) => Math.max(0, Math.min(99, Math.round(Number(v) || 0)));
-      const curVal = clamp(curInp ? curInp.value : 0);
-      const wkVal = clamp(wkInp ? wkInp.value : 0);
-      const qAction = actSel && actSel.value === "hard_stop" ? "hard_stop" : "drain";
-      if (curInp) curInp.value = String(curVal);
-      if (wkInp) wkInp.value = String(wkVal);
-      btn.disabled = true;
-      try {
-        const res = await api(`/api/accounts/${encodeURIComponent(id)}/quota-reserve`, {
-          method: "POST",
-          body: JSON.stringify({
-            current_reserve_percent: curVal,
-            weekly_reserve_percent: wkVal,
-            quota_action: qAction,
-          }),
-        });
-        const actLabel = qAction === "hard_stop" ? "直接结束" : "优雅结束";
-        toast(
-          curVal > 0 || wkVal > 0
-            ? (res.quota_blocked
-                ? `已保存（5h留${curVal}%/周留${wkVal}% · ${actLabel} · 当前已拦截）`
-                : `已保存（5h留${curVal}%/周留${wkVal}% · ${actLabel}）`)
-            : "已取消预留额度限制"
-        );
-        await loadAccounts();
-        renderOverview(await api("/api/overview"));
-      } catch (err) {
-        toast(err.message);
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  });
-
-  document.querySelectorAll("[data-cleanup-chats]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.cleanupChats;
-      btn.disabled = true;
-      try {
-        const res = await api(`/api/accounts/${encodeURIComponent(id)}/cleanup-task-chats`, {
-          method: "POST",
-          body: JSON.stringify({}),
-        });
-        const delN = (res.deleted || []).length;
-        const missN = (res.not_found || []).length;
-        const errN = (res.errors || []).length;
-        toast(`已清理 ${delN} 个旧 Task 会话（未找到 ${missN}，失败 ${errN}）`);
-        await loadAccounts();
-      } catch (err) {
-        toast(err.message);
-      } finally {
-        btn.disabled = false;
-      }
-    });
   });
 
   document.querySelectorAll("[data-open]").forEach((btn) => {
@@ -1008,43 +1023,56 @@ function wireEvents() {
     });
   }
 
-  const btnAutoCleanup = $("btn-toggle-auto-cleanup");
-  if (btnAutoCleanup) {
-    btnAutoCleanup.addEventListener("click", async () => {
-      const next = !Boolean(state.overview?.auto_delete_task_chats);
+  $("btn-install-ag").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/integrations/install", { method: "POST", body: JSON.stringify({ target: "antigravity" }) });
+      $("integrate-result").textContent = res.path;
+      toast("Antigravity 插件已配置");
+      loadDoctor();
+    } catch (err) { toast(err.message); }
+  });
+
+  const btnCodex = $("btn-install-codex");
+  if (btnCodex) {
+    btnCodex.addEventListener("click", async () => {
       try {
-        const res = await api("/api/config/task-cleanup", {
-          method: "POST",
-          body: JSON.stringify({ auto_delete_task_chats: next }),
-        });
-        renderAutoCleanupButton(Boolean(res.auto_delete_task_chats));
-        toast(res.auto_delete_task_chats ? "已开启：终态自动清理已登记的旧 Task 会话" : "已关闭：仅手动清理旧 Task 会话");
-        renderOverview(await api("/api/overview"));
-      } catch (err) {
-        toast(err.message);
-      }
+        const dir = $("export-dir").value.trim() || null;
+        const res = await api("/api/integrations/install", { method: "POST", body: JSON.stringify({ target: "codex", project_dir: dir }) });
+        $("integrate-result").textContent = res.path;
+        toast("已配置 Codex / ChatGPT 自动编排");
+      } catch (err) { toast(err.message); }
     });
   }
 
-  $("btn-install-ag").addEventListener("click", async () => {
-    const res = await api("/api/integrations/install", { method: "POST", body: JSON.stringify({ target: "antigravity" }) });
-    $("integrate-result").textContent = res.path;
-    toast("Antigravity 插件已安装");
-    loadDoctor();
-  });
+  const btnOpenCode = $("btn-export-opencode");
+  if (btnOpenCode) {
+    btnOpenCode.addEventListener("click", async () => {
+      try {
+        const dir = $("export-dir").value.trim() || null;
+        const res = await api("/api/integrations/install", { method: "POST", body: JSON.stringify({ target: "opencode", project_dir: dir }) });
+        $("integrate-result").textContent = res.path;
+        toast("已配置 OpenCode V2 自动编排");
+      } catch (err) { toast(err.message); }
+    });
+  }
+
   $("btn-export-cursor").addEventListener("click", async () => {
     const dir = $("export-dir").value.trim();
-    if (!dir) return toast("请选择项目目录");
-    const res = await api("/api/integrations/install", { method: "POST", body: JSON.stringify({ target: "cursor", project_dir: dir }) });
-    $("integrate-result").textContent = res.path;
-    toast("已导出 Cursor 配置");
+    if (!dir) return toast("配置 Cursor 请先选择或填写项目目录");
+    try {
+      const res = await api("/api/integrations/install", { method: "POST", body: JSON.stringify({ target: "cursor", project_dir: dir }) });
+      $("integrate-result").textContent = res.path;
+      toast("已导出 Cursor 配置与自动编排规则");
+    } catch (err) { toast(err.message); }
   });
+
   $("btn-export-claude").addEventListener("click", async () => {
-    const dir = $("export-dir").value.trim();
-    if (!dir) return toast("请选择项目目录");
-    const res = await api("/api/integrations/install", { method: "POST", body: JSON.stringify({ target: "claude", project_dir: dir }) });
-    $("integrate-result").textContent = res.path;
-    toast("已导出 Claude Code 配置");
+    try {
+      const dir = $("export-dir").value.trim() || null;
+      const res = await api("/api/integrations/install", { method: "POST", body: JSON.stringify({ target: "claude", project_dir: dir }) });
+      $("integrate-result").textContent = res.path;
+      toast("已配置 Claude Code 免弹窗白名单与自动编排");
+    } catch (err) { toast(err.message); }
   });
 
   document.querySelectorAll("[data-log-cat]").forEach((pill) => {
@@ -1084,23 +1112,28 @@ async function openAccountsModal() {
     const res = await api("/api/accounts/refresh-usage", { method: "POST", body: JSON.stringify({}) });
     const list = res.accounts || [];
     $("accounts-usage-body").innerHTML = list.map((a) => {
-      const usage = a.usage || {};
-      const curR = Number(a.current_reserve_percent ?? a.reserve_percent ?? 0);
-      const wkR = Number(a.weekly_reserve_percent ?? a.reserve_percent ?? 0);
-      const actLabel = a.quota_action === "hard_stop" ? "硬停" : "优雅";
+      const usage = a.usage || null;
+      const curR = clampReserveInt(a.current_reserve_percent ?? a.reserve_percent ?? 0);
+      const wkR = clampReserveInt(a.weekly_reserve_percent ?? a.reserve_percent ?? 0);
+      const curCell = usage && usage.ok
+        ? (usage.current_usage || "—")
+        : (usage && usage.error ? "用量获取失败" : "用量未刷新");
+      const wkCell = usage && usage.ok
+        ? (usage.weekly_limit || "—")
+        : (usage && usage.error ? "用量获取失败" : "用量未刷新");
       const st = a.quota_blocked
-        ? `已拦截/${actLabel}（${a.quota_block_reason || "触线"}）`
-        : (curR > 0 || wkR > 0 ? `5h留${curR}% / 周留${wkR}% · ${actLabel}` : "不限制");
+        ? `已拦截/优雅收尾（${sanitizeQuotaReason(a.quota_block_reason)}）`
+        : (curR > 0 || wkR > 0 ? `5h留${curR}% / 周留${wkR}% · 优雅收尾` : "不限制");
       return `<tr>
         <td>${escapeHtml(a.email || accountDisplayName(a))}</td>
-        <td>${escapeHtml(usage.current_usage || "—")}</td>
-        <td>${escapeHtml(usage.weekly_limit || "—")}</td>
+        <td>${escapeHtml(curCell)}</td>
+        <td>${escapeHtml(wkCell)}</td>
         <td>${escapeHtml(st)}</td>
       </tr>`;
     }).join("") || `<tr><td colspan="4">暂无账号</td></tr>`;
     renderOverview(await api("/api/overview"));
   } catch (err) {
-    $("accounts-usage-body").innerHTML = `<tr><td colspan="4">—</td></tr>`;
+    $("accounts-usage-body").innerHTML = `<tr><td colspan="4">用量获取失败</td></tr>`;
     toast(err.message);
   }
 }

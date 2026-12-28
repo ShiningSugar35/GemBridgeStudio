@@ -103,10 +103,10 @@ class _MockBrowserCDP:
     async def _handle_eval(self, p: dict[str, Any]) -> dict[str, Any]:
         expr = str(p.get("expression") or "")
         sid = p.get("sessionId")
-        if "Temporary chat" in expr or "临时对话" in expr:
+        if "const wantMode =" in expr:
             await self._enter_ui()
             self.prepare_exprs.append(expr)
-            return {"result": {"value": {"mode": "chat", "temporary_chat": "activated"}}}
+            return {"result": {"value": {"ok": True, "execution_mode": "chat", "mode_switched": False}}}
         if "data-model-option" in expr and "models" in expr:
             self.discover_calls += 1
             payload = {
@@ -291,7 +291,8 @@ async def test_module2_chat_temporary_mode_and_silent_custom_model_matching(
     assert mock_cdp.discover_calls == 0
     assert mock_cdp.selected_models == []
     assert mock_cdp.prepare_exprs
-    assert "const wantTemp = true" in mock_cdp.prepare_exprs[-1]
+    assert 'const wantMode = "chat"' in mock_cdp.prepare_exprs[-1]
+    assert "wantTemp" not in mock_cdp.prepare_exprs[-1]
 
     mission_task = hub.task_store.create_mission(
         title="Task Mode",
@@ -303,7 +304,7 @@ async def test_module2_chat_temporary_mode_and_silent_custom_model_matching(
     assert cap_task is not None and cap_task.execution_mode == "task"
     await pool.dispatch_task("acct1", cap_task)
     assert 'const wantMode = "task"' in mock_cdp.prepare_exprs[-1]
-    assert "const wantTemp = false" in mock_cdp.prepare_exprs[-1]
+    assert "wantTemp" not in mock_cdp.prepare_exprs[-1]
 
     app = build_full_app(
         hub,
