@@ -1473,9 +1473,23 @@ def attach_ui(
 
         assert slot.cdp_client is not None
         async with slot.ui_lock:
-            page_sid = await slot.cdp_client.ensure_page_session()
-            await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
-            res = await slot.cdp_client.apply_custom_model(raw_query, session_id=page_sid)
+            try:
+                page_sid = await slot.cdp_client.ensure_page_session(require_app_page=True)
+            except TypeError:
+                page_sid = await slot.cdp_client.ensure_page_session()
+            try:
+                await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
+                res = await slot.cdp_client.apply_custom_model(raw_query, session_id=page_sid)
+            except RuntimeError as exc:
+                if "-32001" not in str(exc) and "session with given id not found" not in str(exc).lower():
+                    raise
+                slot.cdp_client.evict_session(page_sid)
+                try:
+                    page_sid = await slot.cdp_client.ensure_page_session(require_app_page=True)
+                except TypeError:
+                    page_sid = await slot.cdp_client.ensure_page_session()
+                await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
+                res = await slot.cdp_client.apply_custom_model(raw_query, session_id=page_sid)
 
         if res.get("account_email") and not slot.config.email:
             slot.config.email = str(res["account_email"])
