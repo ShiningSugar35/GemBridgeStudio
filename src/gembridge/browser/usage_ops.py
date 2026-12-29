@@ -20,8 +20,18 @@ from gembridge.core.models import TaskCapsule
 logger = logging.getLogger(__name__)
 
 USAGE_REFRESH_INTERVAL_S = 900.0
-USAGE_STALE_MAX_S = 1800.0
+USAGE_STALE_MAX_S = 7200.0
 USAGE_REFRESH_TIMEOUT_S = 35.0
+
+
+def slot_is_quota_exhausted(slot: WorkerSlotState) -> bool:
+    """Return True when cached usage shows 100% exhaustion on 5h or weekly window."""
+    usage = slot.usage
+    if usage is None:
+        return False
+    return bool(
+        is_usage_exhausted(usage.current_usage) or is_usage_exhausted(usage.weekly_limit)
+    )
 
 
 def slot_reserve_limits(slot: WorkerSlotState) -> tuple[int, int]:
@@ -71,7 +81,13 @@ def slot_quota_block_reason(
             else f"5h {cur_res}% / weekly {wk_res}%"
         )
     )
-    if usage is None or not usage.ok or usage.fetched_at is None:
+    has_cached_metrics = bool(
+        usage is not None
+        and usage.fetched_at is not None
+        and (usage.current_usage is not None or usage.weekly_limit is not None)
+        and str(usage.error or "").strip().lower() != "login required"
+    )
+    if usage is None or usage.fetched_at is None or (not usage.ok and not has_cached_metrics):
         return f"reserve ({active_tag}) active, usage unavailable"
     current_ts = float(now_ts) if now_ts is not None else time.time()
     age_s = current_ts - float(usage.fetched_at)

@@ -1872,7 +1872,13 @@ def attach_ui(
         await websocket.accept()
         try:
             while not getattr(app.state, "shutting_down", False):
-                await websocket.send_json({"type": "overview", "data": _overview_payload()})
+                await websocket.send_json(
+                    {
+                        "type": "overview",
+                        "data": _overview_payload(),
+                        "accounts": _serialize_accounts(),
+                    }
+                )
                 try:
                     await asyncio.wait_for(ev.wait(), timeout=3.0)
                     break

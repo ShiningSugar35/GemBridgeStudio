@@ -163,10 +163,22 @@ class TaskRuntimeStore:
             if isinstance(raw, list):
                 self._task_chats = [item for item in raw if isinstance(item, dict) and item.get("chat_id")]
 
+    def _trim_task_chats_locked(self, max_entries: int = 2000) -> None:
+        if len(self._task_chats) <= max_entries:
+            return
+        undeleted = [e for e in self._task_chats if not e.get("deleted")]
+        if len(undeleted) >= max_entries:
+            self._task_chats = undeleted[-max_entries:]
+            return
+        keep_deleted = max_entries - len(undeleted)
+        deleted = [e for e in self._task_chats if e.get("deleted")][-keep_deleted:]
+        self._task_chats = deleted + undeleted
+
     def _persist_chat_history(self) -> None:
         if self._chat_history_path is None:
             return
-        _atomic_json_write(self._chat_history_path, self._task_chats[-500:])
+        self._trim_task_chats_locked()
+        _atomic_json_write(self._chat_history_path, self._task_chats)
 
     def record_task_chat(self, account_id: str, task_id: str, chat_id: str) -> bool:
         """Persist a GemBridge-owned Gemini chat_id to the cleanup whitelist registry."""
@@ -198,8 +210,7 @@ class TaskRuntimeStore:
                     "deleted": False,
                 }
             )
-            if len(self._task_chats) > 500:
-                self._task_chats = self._task_chats[-500:]
+            self._trim_task_chats_locked()
             self._persist_chat_history()
             return True
 

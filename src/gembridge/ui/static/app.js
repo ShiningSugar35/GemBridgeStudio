@@ -4,6 +4,8 @@ const state = {
   tunnelMode: "cloudflare_quick",
   tunnelCfg: {},
   accounts: [],
+  lastAccountsSig: "",
+  wsTick: 0,
   activeTasks: [],
   updateState: "idle",
   logCategory: "all",
@@ -73,11 +75,20 @@ const MODE_LABELS = {
 function sanitizeQuotaReason(reason) {
   const raw = String(reason || "").trim();
   if (!raw) return "触发预留阈值";
+  if (/current usage exhausted/i.test(raw)) {
+    return "当前 5h 额度已用满（重置后自动复查恢复）";
+  }
+  if (/weekly limit exhausted/i.test(raw)) {
+    return "本周额度已用满（重置后自动复查恢复）";
+  }
   if (/(-32\d{3}|1011|keepalive|cdp\s*error|websocket|session with given id|exception|traceback)/i.test(raw)) {
     return "用量获取失败";
   }
   if (/usage unavailable/i.test(raw)) {
     return "用量获取失败，预留保护生效";
+  }
+  if (/usage data stale/i.test(raw)) {
+    return "用量缓存待刷新，正在后台自动更新";
   }
   return raw.split(":")[0].trim() || "触发预留阈值";
 }
@@ -423,8 +434,47 @@ function scheduleAutoSaveReserve(id) {
   reserveSaveTimers.set(id, timer);
 }
 
-async function loadAccounts(opts = {}) {
+function accountsRenderSignature(list) {
+  return JSON.stringify(
+    (list || []).map((a) => [
+      a.account_id,
+      a.label,
+      a.email,
+      !!a.paused,
+      !!a.needs_human,
+      a.needs_human_reason || "",
+      !!a.quota_blocked,
+      a.quota_block_reason || "",
+      Number(a.active_tasks || 0),
+      Number(a.active_projects || 0),
+      Number(a.pending_cleanup_chats || 0),
+      a.current_reserve_percent ?? a.reserve_percent ?? 0,
+      a.weekly_reserve_percent ?? a.reserve_percent ?? 0,
+      a.model_mode || "auto",
+      a.custom_model_label || "",
+      a.usage ? [!!a.usage.ok, a.usage.current_usage || "", a.usage.weekly_limit || "", !!a.usage.error] : null,
+    ])
+  );
+}
+
+function renderAccounts(list, opts = {}) {
   const resetDrafts = Boolean(opts && opts.resetDrafts);
+  const fromWs = Boolean(opts && opts.fromWs);
+  const grid = $("accounts-grid");
+  if (!grid) return;
+
+  const nextSig = accountsRenderSignature(list);
+  if (fromWs) {
+    if (document.activeElement && document.activeElement.closest("#accounts-grid")) {
+      state.accounts = list;
+      return;
+    }
+    if (nextSig === state.lastAccountsSig) {
+      state.accounts = list;
+      return;
+    }
+  }
+
   const draftModes = new Map();
   if (!resetDrafts) {
     document.querySelectorAll("[data-acct-mode]").forEach((sel) => {
@@ -440,13 +490,13 @@ async function loadAccounts(opts = {}) {
       }
     });
   }
-  const list = await api("/api/accounts");
   state.accounts = list;
+  state.lastAccountsSig = nextSig;
   if (!list.length) {
-    $("accounts-grid").innerHTML = "";
+    grid.innerHTML = "";
     return;
   }
-  $("accounts-grid").innerHTML = list.map((a) => {
+  grid.innerHTML = list.map((a) => {
     const draft = draftModes.get(a.account_id);
     const isCustom = draft ? draft.mode === "custom" : a.model_mode === "custom";
     const customHidden = isCustom ? "" : "hidden";
@@ -458,9 +508,13 @@ async function loadAccounts(opts = {}) {
     const usage = a.usage || null;
     const curReservePct = clampReserveInt(a.current_reserve_percent ?? a.reserve_percent ?? 0);
     const wkReservePct = clampReserveInt(a.weekly_reserve_percent ?? a.reserve_percent ?? 0);
+    const pendingGc = Number(a.pending_cleanup_chats || 0);
+    const gcSuffix = pendingGc > 0 ? ` · 待清理会话：${pendingGc}` : "";
     const quotaText = formatUsageStatusText(usage);
+    const isExhaustedReason = /exhausted/i.test(String(a.quota_block_reason || ""));
+    const quotaPrefix = isExhaustedReason ? "额度状态：" : "已保护（优雅收尾）：";
     const quotaWarn = a.quota_blocked
-      ? `<div class="acct-quota-warn">已保护（优雅收尾）：${escapeHtml(sanitizeQuotaReason(a.quota_block_reason))}</div>`
+      ? `<div class="acct-quota-warn">${quotaPrefix}${escapeHtml(sanitizeQuotaReason(a.quota_block_reason))}</div>`
       : "";
     const humanWarn = needsHuman
       ? `<div class="acct-quota-warn">需人工检查：${escapeHtml(a.needs_human_reason || "请点击下方『连接器授权』或『进入该gemini主页』检查登录与 GemBridge 连接器。")}</div>`
@@ -471,7 +525,7 @@ async function loadAccounts(opts = {}) {
           <input class="acct-label" data-label="${escapeHtml(a.account_id)}" value="${escapeHtml(accountDisplayName(a))}" title="点击编辑备注名" />
           <button class="btn danger" data-del="${escapeHtml(a.account_id)}">删除</button>
         </div>
-        <div class="acct-projects">运行任务：${Number(a.active_tasks || 0)}个（项目：${Number(a.active_projects || 0)}个）</div>
+        <div class="acct-projects">运行任务：${Number(a.active_tasks || 0)}个（项目：${Number(a.active_projects || 0)}个）${escapeHtml(gcSuffix)}</div>
         <div class="acct-usage">${escapeHtml(quotaText)}</div>
         ${humanWarn}
         ${quotaWarn}
@@ -624,6 +678,11 @@ async function loadAccounts(opts = {}) {
       } catch (err) { toast(err.message); }
     });
   });
+}
+
+async function loadAccounts(opts = {}) {
+  const list = await api("/api/accounts");
+  renderAccounts(list, opts);
 }
 
 function formatLocalTime(isoTs) {
@@ -1241,7 +1300,17 @@ function connectWs() {
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
-      if (msg.type === "overview") renderOverview(msg.data);
+      if (msg.type === "overview") {
+        renderOverview(msg.data);
+        if (Array.isArray(msg.accounts)) {
+          renderAccounts(msg.accounts, { fromWs: true });
+        }
+        state.wsTick = (state.wsTick || 0) + 1;
+        const healthTab = $("tab-health");
+        if (healthTab && healthTab.classList.contains("active") && state.wsTick % 2 === 0) {
+          loadLogs().catch(() => {});
+        }
+      }
     } catch (_) {}
   };
   ws.onclose = () => setTimeout(connectWs, 4000);

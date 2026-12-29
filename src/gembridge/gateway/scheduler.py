@@ -67,6 +67,8 @@ class BackgroundMissionScheduler:
         supervisor: RalphLoopSupervisor | None = None,
         supervise_interval_s: float = 60.0,
         hibernate_interval_s: float = 30.0,
+        chat_gc_interval_s: float = 45.0,
+        chat_gc_batch_size: int = 8,
         stuck_timeout_s: float | None = None,
         hard_handshake_timeout_s: float = HARD_HANDSHAKE_TIMEOUT_S,
         oauth_invalid_client_isolate_s: float = OAUTH_INVALID_CLIENT_ISOLATE_S,
@@ -90,6 +92,8 @@ class BackgroundMissionScheduler:
         self.supervisor = supervisor
         self.supervise_interval_s = max(0.05, float(supervise_interval_s))
         self.hibernate_interval_s = max(0.1, float(hibernate_interval_s))
+        self.chat_gc_interval_s = max(0.0, float(chat_gc_interval_s))
+        self.chat_gc_batch_size = max(1, int(chat_gc_batch_size))
         self.hard_handshake_timeout_s = max(1.0, float(hard_handshake_timeout_s))
         self.oauth_invalid_client_isolate_s = max(1.0, float(oauth_invalid_client_isolate_s))
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -98,6 +102,7 @@ class BackgroundMissionScheduler:
         self._stop_flag = False
         self._last_supervise = 0.0
         self._last_hibernate = 0.0
+        self._last_chat_gc_by_account: dict[str, float] = {}
         self._dispatched_tasks: set[str] = set()
         self._task_dispatched_at: dict[str, float] = {}
         self._next_check_at: dict[str, float] = {}
@@ -201,13 +206,16 @@ class BackgroundMissionScheduler:
             self.notify()
         return ids
 
-    async def _piggyback_refresh_usage_on_dispatch(self) -> None:
-        """Piggyback silent usage refresh ONLY on real task dispatch with >=15m (900s) cooldown."""
+    async def _piggyback_refresh_usage_on_dispatch(
+        self, *, only_protected_or_exhausted: bool = False
+    ) -> None:
+        """Refresh due usage (>=15m cooldown); wakes hibernated reserve/exhausted accounts to auto-recover."""
         from gembridge.browser.usage_ops import (
             USAGE_REFRESH_INTERVAL_S,
             account_usage_needs_refresh,
             refresh_usage,
             slot_is_connected,
+            slot_is_quota_exhausted,
             slot_reserve_percent,
         )
 
@@ -216,6 +224,10 @@ class BackgroundMissionScheduler:
             if not slot_is_connected(slot):
                 continue
             has_reserve = slot_reserve_percent(slot) > 0
+            is_exhausted = slot_is_quota_exhausted(slot)
+            must_wake = has_reserve or is_exhausted
+            if only_protected_or_exhausted and not must_wake:
+                continue
             has_valid_snap = bool(
                 slot.usage is not None and slot.usage.ok and slot.usage.fetched_at is not None
             )
@@ -223,22 +235,70 @@ class BackgroundMissionScheduler:
             cooldown_ok = (slot.last_usage_check <= 0.0) or (
                 (now_mono - slot.last_usage_check) >= USAGE_REFRESH_INTERVAL_S
             )
-            if has_reserve and not has_valid_snap:
+            if has_reserve and not has_valid_snap and cooldown_ok:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
                         refresh_usage(self.worker_pool, aid, wake_if_hibernated=True),
                         timeout=40.0,
                     )
-            elif due_by_age and cooldown_ok and (has_reserve or not slot.hibernated):
+            elif due_by_age and cooldown_ok and (must_wake or not slot.hibernated):
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
                         refresh_usage(
                             self.worker_pool,
                             aid,
-                            wake_if_hibernated=has_reserve,
+                            wake_if_hibernated=must_wake,
                         ),
                         timeout=40.0,
                     )
+
+    async def _sweep_expired_task_chats(
+        self, *, now: float, busy_accounts: set[str]
+    ) -> dict[str, int]:
+        """Incrementally delete whitelisted terminal task conversations on idle accounts."""
+        if not self.worker_pool.auto_delete_task_chats or self.chat_gc_interval_s <= 0.0:
+            return {}
+        from gembridge.browser.usage_ops import slot_is_connected
+
+        swept: dict[str, int] = {}
+        for aid, slot in list(self.worker_pool.slots.items()):
+            if not slot_is_connected(slot) or aid in busy_accounts or slot.tabs:
+                continue
+            last_gc = self._last_chat_gc_by_account.get(aid, 0.0)
+            if last_gc > 0.0 and (now - last_gc) < self.chat_gc_interval_s:
+                continue
+            pending_cids = self.hub.task_store.list_recorded_chats(
+                aid, only_undeleted=True, only_terminal=True
+            )
+            if not pending_cids:
+                continue
+            self._last_chat_gc_by_account[aid] = now
+            batch = list(reversed(pending_cids))[: self.chat_gc_batch_size]
+            with contextlib.suppress(Exception):
+                res = await self.worker_pool.delete_recorded_chats(
+                    aid,
+                    batch,
+                    on_deleted=self.hub.task_store.mark_chat_deleted,
+                    wake_if_hibernated=True,
+                )
+                cleared = len(res.get("deleted") or []) + len(res.get("not_found") or [])
+                if cleared > 0:
+                    swept[aid] = cleared
+                    remaining = len(
+                        self.hub.task_store.list_recorded_chats(
+                            aid, only_undeleted=True, only_terminal=True
+                        )
+                    )
+                    self.hub.record_event(
+                        "chat_gc/swept",
+                        {
+                            "account_id": aid,
+                            "deleted": len(res.get("deleted") or []),
+                            "not_found": len(res.get("not_found") or []),
+                            "remaining": remaining,
+                        },
+                    )
+        return swept
 
     async def dispatch_pending(self) -> list[dict[str, Any]]:
         """Dispatch pending TaskCapsules while enforcing per-project & 5-tab account limits."""
@@ -654,6 +714,7 @@ class BackgroundMissionScheduler:
         """Execute one scheduling cycle (reap -> dispatch -> supervise -> hibernate; zero background usage poll)."""
         now = time.monotonic()
         await self._reap_terminal_task_tabs()
+        await self._piggyback_refresh_usage_on_dispatch(only_protected_or_exhausted=True)
         dispatched = await self.dispatch_pending()
         dispatched_ids = {
             str(item["task_id"]) for item in dispatched if item.get("task_id")
@@ -681,6 +742,11 @@ class BackgroundMissionScheduler:
             )
             self._last_supervise = now
 
+        swept_chats = await self._sweep_expired_task_chats(
+            now=time.monotonic(),
+            busy_accounts=set(self.hub.task_store.running_task_counts().keys()),
+        )
+
         hibernated: list[str] = []
         if force_hibernate or (now - self._last_hibernate) >= self.hibernate_interval_s:
             hibernated = await self.worker_pool.hibernate_idle(busy_accounts=busy_accounts)
@@ -690,6 +756,7 @@ class BackgroundMissionScheduler:
             "dispatched": dispatched,
             "supervised": supervised,
             "hibernated": hibernated,
+            "swept_chats": swept_chats,
         }
 
     async def _run_loop(self) -> None:
