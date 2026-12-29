@@ -73,6 +73,8 @@ class BackgroundMissionScheduler:
     ) -> None:
         self.hub = hub
         self.worker_pool = worker_pool
+        if getattr(self.worker_pool, "running_task_provider", None) is None:
+            self.worker_pool.running_task_provider = self.hub.task_store.running_tasks
         if supervisor is None:
             from gembridge.browser.pool import RalphLoopSupervisor
 
@@ -337,6 +339,22 @@ class BackgroundMissionScheduler:
                 )
                 results.append({"task_id": capsule.task_id, **res})
             except Exception as exc:  # noqa: BLE001
+                if "reached max_concurrent_tabs_per_account" in str(exc):
+                    logger.info(
+                        "Deferring task %s on %s due to active tab ceiling: %s",
+                        capsule.task_id,
+                        account_id,
+                        exc,
+                    )
+                    results.append(
+                        {
+                            "task_id": capsule.task_id,
+                            "account_id": account_id,
+                            "status": "deferred",
+                            "error": str(exc),
+                        }
+                    )
+                    continue
                 logger.warning(
                     "Failed dispatching task %s on %s: %s", capsule.task_id, account_id, exc
                 )
@@ -615,14 +633,20 @@ class BackgroundMissionScheduler:
         return min(candidates)
 
     async def _reap_terminal_task_tabs(self) -> None:
+        active_projs = self.hub.task_store.active_projects_by_account()
         for aid, slot in list(self.worker_pool.slots.items()):
-            for tab in list(slot.tabs.values()):
-                if not tab.task_id:
-                    continue
-                cap = self.hub.task_store.get_task(tab.task_id)
-                if cap is None or cap.status in ("completed", "failed", "cancelled"):
+            aid_projs = active_projs.get(aid, set())
+            for key, tab in list(slot.tabs.items()):
+                if tab.task_id:
+                    cap = self.hub.task_store.get_task(tab.task_id)
+                    if cap is None or cap.status in ("completed", "failed", "cancelled"):
+                        with contextlib.suppress(Exception):
+                            await self.worker_pool.close_task_tab(aid, tab.project_id, tab.task_id)
+                        slot.tabs.pop(key, None)
+                elif tab.project_id not in aid_projs:
                     with contextlib.suppress(Exception):
-                        await self.worker_pool.close_task_tab(aid, tab.project_id, tab.task_id)
+                        await self.worker_pool.close_task_tab(aid, tab.project_id, None)
+                    slot.tabs.pop(key, None)
 
     async def run_once(
         self, *, force_supervise: bool = False, force_hibernate: bool = False

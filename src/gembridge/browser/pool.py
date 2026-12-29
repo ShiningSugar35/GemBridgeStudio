@@ -685,32 +685,113 @@ class MultiAccountWorkerPool:
         if not account_id:
             return False
         slot = self.slots.get(account_id)
-        if slot is None or slot.hibernated:
-            return False
-        await self.ensure_live_cdp(slot)
-        if slot.cdp_client is None:
+        if slot is None:
             return False
         tab = self.get_tab_for_task(account_id, project_id, task_id)
         if tab is None:
             return False
         key = tab.tab_key or self.tab_key_for(project_id, task_id)
-        await self._wait_tab_idle(slot.cdp_client, tab.session_id, max_wait_s=5.0)
-        captured_cid = await self.capture_tab_chat_id(slot, tab)
-        if captured_cid and self.auto_delete_task_chats:
-            await self._delete_whitelisted_chat_in_session(
-                slot, captured_cid, session_id=tab.session_id
-            )
-        slot.tabs.pop(key, None)
-        with contextlib.suppress(Exception):
-            targets = await slot.cdp_client.list_targets()
-            pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page"]
-            if len(pages) <= 1:
-                new_blank = await slot.cdp_client.create_tab(chat_url)
-                if new_blank:
-                    bsid = await slot.cdp_client.attach_to_target(new_blank)
-                    await install_auto_allow_via_cdp(slot.cdp_client, self.app_names, session_id=bsid)
-            await slot.cdp_client.close_tab(tab.target_id)
+        if slot.hibernated:
+            slot.tabs.pop(key, None)
+            return True
+        await self.ensure_live_cdp(slot)
+        if slot.cdp_client is None:
+            slot.tabs.pop(key, None)
+            return False
+        try:
+            with contextlib.suppress(Exception):
+                await self._wait_tab_idle(slot.cdp_client, tab.session_id, max_wait_s=5.0)
+            captured_cid = None
+            with contextlib.suppress(Exception):
+                captured_cid = await self.capture_tab_chat_id(slot, tab)
+            if captured_cid and self.auto_delete_task_chats:
+                with contextlib.suppress(Exception):
+                    await self._delete_whitelisted_chat_in_session(
+                        slot, captured_cid, session_id=tab.session_id
+                    )
+        finally:
+            slot.tabs.pop(key, None)
+            with contextlib.suppress(Exception):
+                targets = await slot.cdp_client.list_targets()
+                pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page"]
+                if len(pages) <= 1:
+                    new_blank = await slot.cdp_client.create_tab(chat_url)
+                    if new_blank:
+                        bsid = await slot.cdp_client.attach_to_target(new_blank)
+                        await install_auto_allow_via_cdp(
+                            slot.cdp_client, self.app_names, session_id=bsid
+                        )
+                await slot.cdp_client.close_tab(tab.target_id)
         return True
+
+    async def _evict_idle_tabs_for_capacity(
+        self,
+        slot: WorkerSlotState,
+        *,
+        keep_key: str,
+        chat_url: str = "https://gemini.google.com/app",
+    ) -> int:
+        """Prune closed targets and idle/completed tabs before enforcing max_concurrent_tabs."""
+        evicted = 0
+        client = slot.cdp_client
+        if client is not None:
+            with contextlib.suppress(Exception):
+                targets = await client.list_targets()
+                live_ids = {
+                    str(t.get("targetId"))
+                    for t in targets
+                    if isinstance(t, dict) and t.get("targetId")
+                }
+                if live_ids:
+                    for k, t in list(slot.tabs.items()):
+                        if k != keep_key and t.target_id not in live_ids:
+                            slot.tabs.pop(k, None)
+                            sessions = getattr(client, "_target_sessions", None)
+                            if isinstance(sessions, dict):
+                                sessions.pop(t.target_id, None)
+                            evicted += 1
+
+        if (
+            len(slot.tabs) < self.max_concurrent_tabs_per_account
+            or self.running_task_provider is None
+        ):
+            return evicted
+
+        active_tids: set[str] = set()
+        active_projs: set[str] = set()
+        aid = slot.config.account_id
+        try:
+            for t in self.running_task_provider() or []:
+                if (
+                    getattr(t, "account_id", None) == aid
+                    and getattr(t, "status", None) in IN_FLIGHT_TASK_STATUSES
+                ):
+                    tid_val = getattr(t, "task_id", None)
+                    proj_val = getattr(t, "project_id", None)
+                    if tid_val:
+                        active_tids.add(str(tid_val))
+                    if proj_val:
+                        active_projs.add(str(proj_val))
+        except Exception:  # noqa: BLE001
+            return evicted
+
+        idle_entries = [
+            (k, t)
+            for k, t in slot.tabs.items()
+            if k != keep_key
+            and (
+                (t.task_id is not None and t.task_id not in active_tids)
+                or (t.task_id is None and t.project_id not in active_projs)
+            )
+        ]
+        idle_entries.sort(key=lambda kv: kv[1].last_used_at)
+        for k, t in idle_entries:
+            if len(slot.tabs) < self.max_concurrent_tabs_per_account:
+                break
+            await self.close_task_tab(aid, t.project_id, t.task_id, chat_url=chat_url)
+            slot.tabs.pop(k, None)
+            evicted += 1
+        return evicted
 
     async def ensure_project_tab(
         self,
@@ -725,6 +806,8 @@ class MultiAccountWorkerPool:
         slot = await self.ensure_started(account_id, visible=self._background_visible)
         assert slot.cdp_client is not None
         key = self.tab_key_for(project_id, task_id)
+        if len(slot.tabs) >= self.max_concurrent_tabs_per_account and key not in slot.tabs:
+            await self._evict_idle_tabs_for_capacity(slot, keep_key=key, chat_url=chat_url)
         if len(slot.tabs) >= self.max_concurrent_tabs_per_account and key not in slot.tabs:
             raise RuntimeError(
                 f"Account {account_id!r} reached max_concurrent_tabs_per_account="
