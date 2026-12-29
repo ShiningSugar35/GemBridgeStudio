@@ -126,6 +126,7 @@ def _bootstrap_runtime(
     hub = GemBridgeHub(
         backends,
         default_backend_id=cfg.default_backend_id,
+        permission_mode=cfg.permission_mode,
         auth=auth,
         state_dir=sdir,
         cas_max_bytes=cfg.cas_max_bytes,

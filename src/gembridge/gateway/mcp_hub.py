@@ -17,7 +17,12 @@ from fastapi.responses import JSONResponse
 from gembridge import __version__
 from gembridge.backends.base import ExecutionBackend
 from gembridge.backends.local import LocalBackend
-from gembridge.core.models import IN_FLIGHT_TASK_STATUSES, WorkspaceRoot, utc_now_iso
+from gembridge.core.models import (
+    IN_FLIGHT_TASK_STATUSES,
+    PermissionMode,
+    WorkspaceRoot,
+    utc_now_iso,
+)
 from gembridge.core.security import SecurityError, redact_secrets, resolve_local_canonical
 from gembridge.gateway.auth import (
     DEFAULT_OAUTH_STORE_FILENAME,
@@ -182,6 +187,7 @@ class GemBridgeHub:
         backends: dict[str, ExecutionBackend],
         *,
         default_backend_id: str = "local",
+        permission_mode: PermissionMode | None = None,
         auth: CapabilityAuth | None = None,
         task_store: TaskRuntimeStore | None = None,
         state_dir: Path | None = None,
@@ -192,6 +198,7 @@ class GemBridgeHub:
     ) -> None:
         self.backends = backends
         self.default_backend_id = default_backend_id
+        self.permission_mode: PermissionMode | None = permission_mode
         self.state_dir = state_dir
         self.output_max_bytes = output_max_bytes
         if auth is not None:
@@ -226,26 +233,36 @@ class GemBridgeHub:
         if self.auth.event_listener is None:
             self.auth.set_event_listener(self.record_event)
 
+    def _effective_workspace_permission_mode(self) -> PermissionMode:
+        """Resolve permission mode for auto-registered workspaces, never inheriting read-only Demo."""
+        if self.permission_mode is not None:
+            return self.permission_mode
+        for be in self.backends.values():
+            if not isinstance(be, LocalBackend):
+                continue
+            r_cfg, _ = be.router.primary_root
+            if not r_cfg.read_only:
+                return be.policy.mode
+        return "full_auto"
+
     def ensure_local_workspace(self, raw_path: str) -> dict[str, Any]:
         """Idempotently find or register a writable LocalBackend rooted at raw_path."""
         canon = resolve_local_canonical(raw_path)
         if not canon.is_dir():
             raise ValueError(f"Workspace directory does not exist: {canon}")
+        perm = self._effective_workspace_permission_mode()
         for bid, be in self.backends.items():
             if not isinstance(be, LocalBackend):
                 continue
             r_cfg, r_canon = be.router.primary_root
             if not r_cfg.read_only and r_canon == canon:
+                if bid.startswith("ws-") and self.permission_mode is not None:
+                    be.policy.mode = perm
                 return {"backend_id": bid, "path": str(canon), "created": False}
 
         slug = re.sub(r"[^a-z0-9]+", "-", canon.name.lower()).strip("-")[:20] or "root"
         digest = hashlib.sha256(str(canon).lower().encode("utf-8")).hexdigest()[:6]
         bid = f"ws-{slug}-{digest}"
-        perm = "full_auto"
-        for be in self.backends.values():
-            if isinstance(be, LocalBackend):
-                perm = be.policy.mode
-                break
         if bid not in self.backends:
             self.backends[bid] = LocalBackend(
                 [WorkspaceRoot(root_id="main", path=str(canon), label=canon.name, is_primary=True)],
@@ -253,6 +270,9 @@ class GemBridgeHub:
                 output_max_bytes=self.output_max_bytes,
             )
             return {"backend_id": bid, "path": str(canon), "created": True}
+        existing = self.backends[bid]
+        if isinstance(existing, LocalBackend) and self.permission_mode is not None:
+            existing.policy.mode = perm
         return {"backend_id": bid, "path": str(canon), "created": False}
 
     def record_event(self, event: str, payload: dict[str, Any]) -> None:
