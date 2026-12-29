@@ -220,23 +220,50 @@ class MultiAccountWorkerPool:
                 started_tmp = True
             assert slot.cdp_client is not None
             async with slot.ui_lock:
-                for cid in valid_ids:
-                    try:
-                        res = await slot.cdp_client.delete_conversation(cid)
-                        if res.get("deleted"):
-                            deleted.append(cid)
-                            if callable(on_deleted):
-                                with contextlib.suppress(Exception):
-                                    on_deleted(account_id, cid)
-                        elif res.get("status") == "not_found":
-                            not_found.append(cid)
-                            if callable(on_deleted):
-                                with contextlib.suppress(Exception):
-                                    on_deleted(account_id, cid)
-                        else:
-                            errors.append({"chat_id": cid, "status": str(res.get("status") or "failed")})
-                    except Exception as exc:  # noqa: BLE001 - continue remaining whitelist deletions
-                        errors.append({"chat_id": cid, "status": str(exc)[:160]})
+                temp_tid = ""
+                gc_sid: str | None = None
+                use_live_ws_tab = (
+                    getattr(slot.cdp_client, "_ws", None) is not None
+                    and getattr(slot.cdp_client, "_handler", None) is None
+                )
+                try:
+                    if use_live_ws_tab:
+                        temp_tid = await slot.cdp_client.create_tab("https://gemini.google.com/app")
+                        if temp_tid:
+                            gc_sid = await slot.cdp_client.attach_to_target(temp_tid)
+                            if not slot.tabs:
+                                await slot.cdp_client.activate_target(temp_tid)
+                            await slot.cdp_client.wait_for_page_ready(
+                                session_id=gc_sid, timeout_s=8.0
+                            )
+                    for cid in valid_ids:
+                        try:
+                            if gc_sid is not None:
+                                res = await slot.cdp_client.delete_conversation(
+                                    cid, session_id=gc_sid, timeout_s=3.6
+                                )
+                            else:
+                                res = await slot.cdp_client.delete_conversation(cid)
+                            if res.get("deleted"):
+                                deleted.append(cid)
+                                if callable(on_deleted):
+                                    with contextlib.suppress(Exception):
+                                        on_deleted(account_id, cid)
+                            elif res.get("status") == "not_found":
+                                not_found.append(cid)
+                                if callable(on_deleted):
+                                    with contextlib.suppress(Exception):
+                                        on_deleted(account_id, cid)
+                            else:
+                                errors.append(
+                                    {"chat_id": cid, "status": str(res.get("status") or "failed")}
+                                )
+                        except Exception as exc:  # noqa: BLE001 - continue remaining whitelist deletions
+                            errors.append({"chat_id": cid, "status": str(exc)[:160]})
+                finally:
+                    if temp_tid and slot.cdp_client is not None:
+                        with contextlib.suppress(Exception):
+                            await slot.cdp_client.close_tab(temp_tid)
             return {"deleted": deleted, "not_found": not_found, "errors": errors}
         finally:
             if started_tmp:
