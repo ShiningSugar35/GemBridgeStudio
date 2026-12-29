@@ -1144,9 +1144,18 @@ def attach_ui(
     @router.post("/api/config/permission")
     async def api_set_permission(body: PermissionUpdateRequest) -> dict[str, Any]:
         runtime_cfg.permission_mode = body.mode
-        for be in hub.backends.values():
-            if hasattr(be, "policy"):
-                be.policy.mode = body.mode
+        hub.permission_mode = body.mode
+        for bid, be in hub.backends.items():
+            if not hasattr(be, "policy"):
+                continue
+            if (
+                bid == hub.default_backend_id
+                and isinstance(be, LocalBackend)
+                and all(r.read_only for r, _ in be.router.roots)
+            ):
+                be.policy.mode = "read_only"
+                continue
+            be.policy.mode = body.mode
         _save_cfg()
         return {"permission_mode": runtime_cfg.permission_mode}
 
