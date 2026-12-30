@@ -47,6 +47,9 @@ TURN_TOOL_BUDGET_SOFT_WARN = 18
 MAIN_AGENT_RELAY_SOFT_WARN = 16
 CLAIMABLE_TASK_STATUSES = ("pending", "dispatched", "handoff_pending")
 TERMINAL_OR_BLOCKED_STATUSES = ("cancelled", "completed", "failed", "needs_human", "paused")
+GEMBRIDGE_SIDEBAR_TRIGGER_RE = re.compile(
+    r"(?:@GemBridge\s+)?(?:领取任务|接力继续任务)\s+#(T_[0-9a-fA-F]{8})\b"
+)
 
 _VERIFY_CMD_RE = re.compile(
     r"\b(pytest|py\.test|unittest|ruff|flake8|mypy|pyright|tsc|eslint|vitest|jest|"
@@ -257,6 +260,68 @@ class TaskRuntimeStore:
                     changed = True
             if changed:
                 self._persist_chat_history()
+
+    def reconcile_sidebar_task_chats(
+        self,
+        account_id: str,
+        sidebar_items: list[dict[str, str]],
+        *,
+        active_chat_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Recover falsely-deleted whitelist chats and terminal #T_<8hex> task chats seen live in sidebar."""
+        aid = str(account_id or "").strip()
+        if not aid or not sidebar_items:
+            return []
+        active = active_chat_ids or set()
+        recovered: list[str] = []
+        changed = False
+        with self._lock:
+            by_cid: dict[str, dict[str, Any]] = {
+                str(e.get("chat_id")): e
+                for e in self._task_chats
+                if e.get("account_id") == aid and e.get("chat_id")
+            }
+            for item in sidebar_items:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("chat_id") or "").strip()
+                if not cid or cid in active or cid in recovered:
+                    continue
+                existing = by_cid.get(cid)
+                if existing is not None:
+                    tid = str(existing.get("task_id") or "")
+                    cap = self._tasks.get(tid) if tid else None
+                    if cap is not None and cap.status in IN_FLIGHT_TASK_STATUSES:
+                        continue
+                    if existing.get("deleted"):
+                        existing["deleted"] = False
+                        existing.pop("deleted_at", None)
+                        changed = True
+                        recovered.append(cid)
+                    continue
+                label = str(item.get("label") or "")
+                m = GEMBRIDGE_SIDEBAR_TRIGGER_RE.search(label)
+                if not m:
+                    continue
+                tid = m.group(1)
+                cap = self._tasks.get(tid)
+                if cap is not None and cap.status in IN_FLIGHT_TASK_STATUSES:
+                    continue
+                new_entry: dict[str, Any] = {
+                    "account_id": aid,
+                    "task_id": tid,
+                    "chat_id": cid,
+                    "recorded_at": utc_now_iso(),
+                    "deleted": False,
+                }
+                self._task_chats.append(new_entry)
+                by_cid[cid] = new_entry
+                changed = True
+                recovered.append(cid)
+            if changed:
+                self._trim_task_chats_locked()
+                self._persist_chat_history()
+        return recovered
 
     def set_enqueue_listener(self, listener: Callable[[TaskCapsule], None] | None) -> None:
         """Register a callback fired whenever a task capsule is enqueued."""
