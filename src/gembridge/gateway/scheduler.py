@@ -17,9 +17,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MIN_SUPERVISE_FLOOR_S = 60.0
-HANDSHAKE_CHECK_INTERVAL_S = 65.0
+HANDSHAKE_CHECK_INTERVAL_S = 35.0
 HARD_HANDSHAKE_TIMEOUT_S = 90.0
 OAUTH_INVALID_CLIENT_ISOLATE_S = 45.0
+COLD_CONNECTOR_WARMUP_S = 1800.0
 MAX_SUPERVISE_BACKOFF_S = 600.0
 
 
@@ -124,12 +125,11 @@ class BackgroundMissionScheduler:
             if claimed_aid:
                 c_slot = self.worker_pool.slots.get(claimed_aid)
                 if c_slot is not None:
-                    c_slot.consecutive_unclaimed_handshakes = 0
-                    c_slot.needs_human = False
-                    c_slot.needs_human_reason = None
+                    c_slot.note_connector_ok()
             iv = compute_base_supervise_interval_s(cap)
             self._current_interval[tid] = iv
             self._next_check_at[tid] = time.monotonic() + iv
+            self.notify()
             return
         if event == "task/handoff_requested":
             self._next_check_at[tid] = time.monotonic() + 8.0
@@ -300,6 +300,21 @@ class BackgroundMissionScheduler:
                     )
         return swept
 
+    def _needs_single_handshake_warmup(self, account_id: str, *, now: float) -> bool:
+        """Serialize first handshake on cold/recovering OAuth accounts to avoid /token refresh races."""
+        slot = self.worker_pool.slots.get(account_id)
+        if slot is None:
+            return False
+        if slot.consecutive_unclaimed_handshakes > 0:
+            return True
+        if not self.hub.auth.clients:
+            return False
+        return (
+            slot.hibernated
+            or slot.last_connector_ok_at <= 0.0
+            or (now - slot.last_connector_ok_at) >= COLD_CONNECTOR_WARMUP_S
+        )
+
     async def dispatch_pending(self) -> list[dict[str, Any]]:
         """Dispatch pending TaskCapsules while enforcing per-project & 5-tab account limits."""
         pending = [
@@ -320,12 +335,22 @@ class BackgroundMissionScheduler:
         if not eligible_ids:
             return []
 
+        plan_now = time.monotonic()
         counts = self.hub.task_store.running_task_counts()
         for aid in eligible_ids:
             counts.setdefault(aid, 0)
         proj_busy = self.hub.task_store.active_projects_by_account()
         for aid in eligible_ids:
             proj_busy.setdefault(aid, set())
+
+        unclaimed_counts: dict[str, int] = {aid: 0 for aid in eligible_ids}
+        for running_cap in self.hub.task_store.running_tasks():
+            r_aid = running_cap.account_id
+            if r_aid in unclaimed_counts and running_cap.status in (
+                "dispatched",
+                "handoff_pending",
+            ):
+                unclaimed_counts[r_aid] += 1
 
         max_tabs = self.worker_pool.max_concurrent_tabs_per_account
         unlocked = self.worker_pool.unlock_single_project_session_limit
@@ -342,7 +367,13 @@ class BackgroundMissionScheduler:
                     continue
                 if not unlocked and cap.project_id in proj_busy.get(aid, set()):
                     continue
+                if (
+                    self._needs_single_handshake_warmup(aid, now=plan_now)
+                    and unclaimed_counts.get(aid, 0) >= 1
+                ):
+                    continue
                 counts[aid] = counts.get(aid, 0) + 1
+                unclaimed_counts[aid] = unclaimed_counts.get(aid, 0) + 1
                 proj_busy.setdefault(aid, set()).add(cap.project_id)
                 planned.append((aid, cap))
             else:
@@ -351,6 +382,12 @@ class BackgroundMissionScheduler:
         if unpinned:
             for cap in unpinned:
                 excl = _excluded_accounts_for(cap)
+                warmup_capped = {
+                    aid
+                    for aid in eligible_ids
+                    if self._needs_single_handshake_warmup(aid, now=plan_now)
+                    and unclaimed_counts.get(aid, 0) >= 1
+                }
                 try:
                     assignments = plan_balanced_fanout(
                         self.worker_pool,
@@ -360,7 +397,7 @@ class BackgroundMissionScheduler:
                         active_projects_by_account=proj_busy,
                         enforce_capacity=True,
                         use_git_worktrees=False,
-                        excluded_accounts=excl,
+                        excluded_accounts=excl | warmup_capped,
                     )
                 except RuntimeError:
                     assignments = []
@@ -368,6 +405,7 @@ class BackgroundMissionScheduler:
                     continue
                 aid = assignments[0].account_id
                 counts[aid] = counts.get(aid, 0) + 1
+                unclaimed_counts[aid] = unclaimed_counts.get(aid, 0) + 1
                 proj_busy.setdefault(aid, set()).add(cap.project_id)
                 planned.append((aid, cap))
 
@@ -440,6 +478,7 @@ class BackgroundMissionScheduler:
         *,
         reason: str,
         is_oauth_invalid_client: bool = False,
+        dispatched_at: float | None = None,
     ) -> str:
         """Release slot quota immediately; reassign once to healthy alt account or fail fast."""
         from gembridge.browser.usage_ops import slot_is_usable
@@ -447,6 +486,11 @@ class BackgroundMissionScheduler:
         if capsule is None:
             return "missing"
         tid = capsule.task_id
+        disp_at = (
+            dispatched_at
+            if dispatched_at is not None
+            else self._task_dispatched_at.get(tid)
+        )
         self._dispatched_tasks.discard(tid)
         self._task_dispatched_at.pop(tid, None)
         self._next_check_at.pop(tid, None)
@@ -456,29 +500,45 @@ class BackgroundMissionScheduler:
                 self.supervisor._clear_trackers(m.mission_id)
 
         slot = self.worker_pool.slots.get(account_id)
+        proven_healthy_since_dispatch = (
+            not is_oauth_invalid_client
+            and slot is not None
+            and disp_at is not None
+            and slot.last_connector_ok_at >= float(disp_at)
+        )
         if slot is not None:
-            slot.consecutive_unclaimed_handshakes += 1
             if is_oauth_invalid_client:
+                slot.consecutive_unclaimed_handshakes += 1
                 slot.needs_human = True
                 slot.needs_human_reason = (
                     "GemBridge OAuth 凭证已失效（invalid_client），"
                     "请点击『连接器授权』删除旧 GemBridge 后重新绑定。"
                 )
-            elif slot.consecutive_unclaimed_handshakes >= 2:
-                slot.needs_human = True
-                slot.needs_human_reason = (
-                    "GemBridge 连接器连续未响应（get_pending_task 未被调用），"
-                    "请点击『连接器授权』检查该账号的 Gemini 已关联应用。"
-                )
+            elif not proven_healthy_since_dispatch:
+                slot.consecutive_unclaimed_handshakes += 1
+                if slot.consecutive_unclaimed_handshakes >= 2:
+                    slot.needs_human = True
+                    slot.needs_human_reason = (
+                        "GemBridge 连接器连续未响应（get_pending_task 未被调用），"
+                        "请点击『连接器授权』检查该账号的 Gemini 已关联应用。"
+                    )
 
         excl = _excluded_accounts_for(capsule)
-        excl.add(account_id)
         reassigned = int(capsule.metadata.get("handshake_reassignments") or "0")
         alt_usable = any(
             aid != account_id and aid not in excl and slot_is_usable(s)
             for aid, s in self.worker_pool.slots.items()
         )
-        if reassigned < 1 and alt_usable:
+        same_account_retry_ok = (
+            not alt_usable
+            and proven_healthy_since_dispatch
+            and slot is not None
+            and account_id not in excl
+            and slot_is_usable(slot)
+        )
+        if not same_account_retry_ok:
+            excl.add(account_id)
+        if reassigned < 1 and (alt_usable or same_account_retry_ok):
             with self.hub.task_store._lock:
                 capsule.metadata["handshake_reassignments"] = str(reassigned + 1)
                 capsule.metadata["excluded_accounts"] = ",".join(sorted(excl))
@@ -540,6 +600,8 @@ class BackgroundMissionScheduler:
                 continue
             slot = self.worker_pool.slots.get(account_id)
             last_tool_at = last_tool_lookup(tid) if callable(last_tool_lookup) else None
+            if last_tool_at is not None and slot is not None:
+                slot.note_connector_ok(at=float(last_tool_at))
 
             in_handshake = (
                 (capsule is not None and capsule.status in ("dispatched", "handoff_pending"))
@@ -579,6 +641,7 @@ class BackgroundMissionScheduler:
                             else f"monotonic_timeout_{int(handshake_elapsed)}s"
                         ),
                         is_oauth_invalid_client=oauth_blackhole,
+                        dispatched_at=disp_at,
                     )
                     advanced.append(mission.mission_id)
                     continue
@@ -675,9 +738,24 @@ class BackgroundMissionScheduler:
                     self._current_interval[tid] = next_iv
                     self._next_check_at[tid] = after_now + next_iv
                 else:
-                    next_base = compute_base_supervise_interval_s(cap_after, updated)
-                    self._current_interval[tid] = next_base
-                    self._next_check_at[tid] = after_now + next_base
+                    still_handshake = (
+                        cap_after is not None
+                        and cap_after.status in ("dispatched", "handoff_pending")
+                    ) or updated.status in ("dispatched", "handoff_pending")
+                    if (
+                        still_handshake
+                        and self.supervisor._handshake_retries.get(mission.mission_id, 0) >= 1
+                    ):
+                        self._current_interval[tid] = max(
+                            1.0, (disp_at + self.hard_handshake_timeout_s) - after_now
+                        )
+                        self._next_check_at[tid] = max(
+                            after_now + 1.0, disp_at + self.hard_handshake_timeout_s
+                        )
+                    else:
+                        next_base = compute_base_supervise_interval_s(cap_after, updated)
+                        self._current_interval[tid] = next_base
+                        self._next_check_at[tid] = after_now + next_base
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Ralph-Loop tick failed for %s: %s", mission.mission_id, exc)
                 self._next_check_at[tid] = current_now + MIN_SUPERVISE_FLOOR_S

@@ -96,10 +96,26 @@ class WorkerSlotState:
     needs_human: bool = False
     needs_human_reason: str | None = None
     consecutive_unclaimed_handshakes: int = 0
+    last_connector_ok_at: float = 0.0
     visible: bool = False
     paused: bool = False
     usage: UsageSnapshot | None = None
     last_usage_check: float = 0.0
+
+    def note_connector_ok(self, *, at: float | None = None) -> None:
+        """Record live MCP connector proof and clear any stale connector-unclaimed latch."""
+        ts = time.monotonic() if at is None else float(at)
+        self.last_connector_ok_at = max(self.last_connector_ok_at, ts)
+        self.consecutive_unclaimed_handshakes = 0
+        reason = self.needs_human_reason or ""
+        if self.needs_human and (
+            not reason
+            or "连接器" in reason
+            or "OAuth" in reason
+            or "get_pending_task" in reason
+        ):
+            self.needs_human = False
+            self.needs_human_reason = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -596,6 +612,9 @@ class MultiAccountWorkerPool:
         """Accumulate per-tab and per-turn tool/task counters."""
         if not account_id:
             return
+        slot = self.slots.get(account_id)
+        if slot is not None and (int(tool_calls_delta) > 0 or task_completed):
+            slot.note_connector_ok()
         tab = self.get_tab_for_task(account_id, project_id, task_id)
         if tab is None:
             return
@@ -1301,7 +1320,7 @@ class RalphLoopSupervisor:
         *,
         worker_pool: MultiAccountWorkerPool | None = None,
         stuck_timeout_s: float | None = None,
-        handshake_timeout_s: float = 65.0,
+        handshake_timeout_s: float = 35.0,
         min_continue_cooldown_s: float = 60.0,
         dispatch_grace_s: float = 60.0,
         app_name: str = "GemBridge",
@@ -1553,13 +1572,19 @@ class RalphLoopSupervisor:
             if self.worker_pool is not None and eff_account:
                 f_slot = self.worker_pool.slots.get(eff_account)
                 if f_slot is not None:
-                    f_slot.consecutive_unclaimed_handshakes += 1
-                    if f_slot.consecutive_unclaimed_handshakes >= 2:
-                        f_slot.needs_human = True
-                        f_slot.needs_human_reason = (
-                            "GemBridge 连接器连续未响应（get_pending_task 未被调用），"
-                            "请点击『连接器授权』检查该账号的 Gemini 已关联应用。"
-                        )
+                    init_disp = dispatched_at if dispatched_at is not None else disp_ts
+                    proven_ok = (
+                        init_disp is not None
+                        and f_slot.last_connector_ok_at >= float(init_disp)
+                    )
+                    if not proven_ok:
+                        f_slot.consecutive_unclaimed_handshakes += 1
+                        if f_slot.consecutive_unclaimed_handshakes >= 2:
+                            f_slot.needs_human = True
+                            f_slot.needs_human_reason = (
+                                "GemBridge 连接器连续未响应（get_pending_task 未被调用），"
+                                "请点击『连接器授权』检查该账号的 Gemini 已关联应用。"
+                            )
             self.task_store.complete_task(
                 rec.task_id,
                 status="failed",
