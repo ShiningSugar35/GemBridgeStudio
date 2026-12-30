@@ -104,6 +104,7 @@ class BackgroundMissionScheduler:
         self._last_supervise = 0.0
         self._last_hibernate = 0.0
         self._last_chat_gc_by_account: dict[str, float] = {}
+        self._last_chat_reconcile_by_account: dict[str, float] = {}
         self._dispatched_tasks: set[str] = set()
         self._task_dispatched_at: dict[str, float] = {}
         self._next_check_at: dict[str, float] = {}
@@ -255,31 +256,78 @@ class BackgroundMissionScheduler:
     async def _sweep_expired_task_chats(
         self, *, now: float, busy_accounts: set[str]
     ) -> dict[str, int]:
-        """Incrementally delete whitelisted terminal task conversations on idle accounts."""
+        """Incrementally delete whitelisted terminal task conversations (idle or idle-UI-lock gaps)."""
         if not self.worker_pool.auto_delete_task_chats or self.chat_gc_interval_s <= 0.0:
             return {}
+        from gembridge.browser.cdp_client import extract_gemini_chat_id
         from gembridge.browser.usage_ops import slot_is_connected
 
         swept: dict[str, int] = {}
         for aid, slot in list(self.worker_pool.slots.items()):
-            if not slot_is_connected(slot) or aid in busy_accounts or slot.tabs:
+            if not slot_is_connected(slot) or slot.ui_lock.locked():
                 continue
-            last_gc = self._last_chat_gc_by_account.get(aid, 0.0)
-            if last_gc > 0.0 and (now - last_gc) < self.chat_gc_interval_s:
+            is_busy = bool(aid in busy_accounts or slot.tabs)
+            if is_busy and len(slot.tabs) >= self.worker_pool.max_concurrent_tabs_per_account:
                 continue
-            pending_cids = self.hub.task_store.list_recorded_chats(
-                aid, only_undeleted=True, only_terminal=True
+            eff_interval = (
+                max(self.chat_gc_interval_s, 60.0) if is_busy else self.chat_gc_interval_s
             )
+            last_gc = self._last_chat_gc_by_account.get(aid, 0.0)
+            if last_gc > 0.0 and (now - last_gc) < eff_interval:
+                continue
+
+            active_cids = {
+                cid
+                for t in slot.tabs.values()
+                if (cid := extract_gemini_chat_id(t.chat_url))
+            }
+            need_reconcile = (not slot.hibernated) and (
+                (now - self._last_chat_reconcile_by_account.get(aid, -9999.0)) >= 120.0
+            )
+            pending_cids = [
+                c
+                for c in self.hub.task_store.list_recorded_chats(
+                    aid, only_undeleted=True, only_terminal=True
+                )
+                if c not in active_cids
+            ]
+            if not pending_cids and not need_reconcile:
+                continue
+
+            if need_reconcile:
+                self._last_chat_reconcile_by_account[aid] = now
+                with contextlib.suppress(Exception):
+                    sidebar_items = await self.worker_pool.scan_account_sidebar_chats(aid)
+                    if sidebar_items:
+                        recovered = self.hub.task_store.reconcile_sidebar_task_chats(
+                            aid, sidebar_items, active_chat_ids=active_cids
+                        )
+                        if recovered:
+                            self.hub.record_event(
+                                "chat_gc/reconciled",
+                                {"account_id": aid, "recovered": len(recovered)},
+                            )
+                            pending_cids = [
+                                c
+                                for c in self.hub.task_store.list_recorded_chats(
+                                    aid, only_undeleted=True, only_terminal=True
+                                )
+                                if c not in active_cids
+                            ]
+
             if not pending_cids:
                 continue
             self._last_chat_gc_by_account[aid] = now
-            batch = list(reversed(pending_cids))[: self.chat_gc_batch_size]
+            batch_limit = (
+                min(4, self.chat_gc_batch_size) if is_busy else self.chat_gc_batch_size
+            )
+            batch = list(reversed(pending_cids))[:batch_limit]
             with contextlib.suppress(Exception):
                 res = await self.worker_pool.delete_recorded_chats(
                     aid,
                     batch,
                     on_deleted=self.hub.task_store.mark_chat_deleted,
-                    wake_if_hibernated=True,
+                    wake_if_hibernated=not is_busy,
                 )
                 cleared = len(res.get("deleted") or []) + len(res.get("not_found") or [])
                 if cleared > 0:

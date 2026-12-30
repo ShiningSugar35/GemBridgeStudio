@@ -238,6 +238,10 @@ class MultiAccountWorkerPool:
             async with slot.ui_lock:
                 temp_tid = ""
                 gc_sid: str | None = None
+                prev_active_tid = ""
+                if slot.tabs:
+                    latest_tab = max(slot.tabs.values(), key=lambda t: t.last_used_at)
+                    prev_active_tid = latest_tab.target_id
                 use_live_ws_tab = (
                     getattr(slot.cdp_client, "_ws", None) is not None
                     and getattr(slot.cdp_client, "_handler", None) is None
@@ -247,8 +251,7 @@ class MultiAccountWorkerPool:
                         temp_tid = await slot.cdp_client.create_tab("https://gemini.google.com/app")
                         if temp_tid:
                             gc_sid = await slot.cdp_client.attach_to_target(temp_tid)
-                            if not slot.tabs:
-                                await slot.cdp_client.activate_target(temp_tid)
+                            await slot.cdp_client.activate_target(temp_tid)
                             await slot.cdp_client.wait_for_page_ready(
                                 session_id=gc_sid, timeout_s=8.0
                             )
@@ -256,8 +259,30 @@ class MultiAccountWorkerPool:
                         try:
                             if gc_sid is not None:
                                 res = await slot.cdp_client.delete_conversation(
-                                    cid, session_id=gc_sid, timeout_s=3.6
+                                    cid, session_id=gc_sid, timeout_s=4.0
                                 )
+                                if res.get("status") == "not_in_loaded_window":
+                                    await slot.cdp_client.send(
+                                        "Page.navigate",
+                                        {"url": f"https://gemini.google.com/app/{cid}"},
+                                        session_id=gc_sid,
+                                    )
+                                    await slot.cdp_client.wait_for_page_ready(
+                                        session_id=gc_sid, timeout_s=4.5
+                                    )
+                                    cur_url = await slot.cdp_client.get_current_url(
+                                        session_id=gc_sid
+                                    )
+                                    if cur_url and extract_gemini_chat_id(cur_url) != cid:
+                                        res = {
+                                            "deleted": False,
+                                            "status": "not_found",
+                                            "chat_id": cid,
+                                        }
+                                    else:
+                                        res = await slot.cdp_client.delete_conversation(
+                                            cid, session_id=gc_sid, timeout_s=4.0
+                                        )
                             else:
                                 res = await slot.cdp_client.delete_conversation(cid)
                             if res.get("deleted"):
@@ -280,11 +305,53 @@ class MultiAccountWorkerPool:
                     if temp_tid and slot.cdp_client is not None:
                         with contextlib.suppress(Exception):
                             await slot.cdp_client.close_tab(temp_tid)
+                    if prev_active_tid and slot.cdp_client is not None:
+                        with contextlib.suppress(Exception):
+                            await slot.cdp_client.activate_target(prev_active_tid)
             return {"deleted": deleted, "not_found": not_found, "errors": errors}
         finally:
             if started_tmp:
                 with contextlib.suppress(Exception):
                     await self.hibernate_slot(account_id)
+
+    async def scan_account_sidebar_chats(self, account_id: str) -> list[dict[str, str]]:
+        """Scan visible sidebar conversations on an already-awake account under ui_lock."""
+        slot = self.slots.get(account_id)
+        if slot is None or slot.hibernated or slot.cdp_client is None:
+            return []
+        scan_fn = getattr(slot.cdp_client, "scan_sidebar_conversations", None)
+        if not callable(scan_fn):
+            return []
+        await self.ensure_live_cdp(slot)
+        if slot.cdp_client is None:
+            return []
+        async with slot.ui_lock:
+            prev_active_tid = ""
+            if slot.tabs:
+                latest_tab = max(slot.tabs.values(), key=lambda t: t.last_used_at)
+                prev_active_tid = latest_tab.target_id
+            temp_tid = ""
+            sid: str | None = None
+            use_live_ws_tab = (
+                getattr(slot.cdp_client, "_ws", None) is not None
+                and getattr(slot.cdp_client, "_handler", None) is None
+            )
+            try:
+                if use_live_ws_tab:
+                    temp_tid = await slot.cdp_client.create_tab("https://gemini.google.com/app")
+                    if temp_tid:
+                        sid = await slot.cdp_client.attach_to_target(temp_tid)
+                        await slot.cdp_client.activate_target(temp_tid)
+                        await slot.cdp_client.wait_for_page_ready(session_id=sid, timeout_s=8.0)
+                items = await scan_fn(session_id=sid)
+                return list(items) if isinstance(items, list) else []
+            finally:
+                if temp_tid and slot.cdp_client is not None:
+                    with contextlib.suppress(Exception):
+                        await slot.cdp_client.close_tab(temp_tid)
+                if prev_active_tid and slot.cdp_client is not None:
+                    with contextlib.suppress(Exception):
+                        await slot.cdp_client.activate_target(prev_active_tid)
 
     def set_session_limit_policy(
         self, *, unlocked: bool, max_tabs: int | None = None
@@ -726,6 +793,7 @@ class MultiAccountWorkerPool:
         task_id: str | None = None,
         *,
         chat_url: str = "https://gemini.google.com/app",
+        hold_ui_lock: bool = True,
     ) -> bool:
         """Wait <=5s idle, capture & delete whitelisted /app/<chat_id> in-place, then close tab."""
         if not account_id:
@@ -744,30 +812,41 @@ class MultiAccountWorkerPool:
         if slot.cdp_client is None:
             slot.tabs.pop(key, None)
             return False
-        try:
-            with contextlib.suppress(Exception):
-                await self._wait_tab_idle(slot.cdp_client, tab.session_id, max_wait_s=5.0)
-            captured_cid = None
-            with contextlib.suppress(Exception):
-                captured_cid = await self.capture_tab_chat_id(slot, tab)
-            if captured_cid and self.auto_delete_task_chats:
+
+        async def _do_close() -> None:
+            assert slot.cdp_client is not None
+            try:
                 with contextlib.suppress(Exception):
-                    await self._delete_whitelisted_chat_in_session(
-                        slot, captured_cid, session_id=tab.session_id
-                    )
-        finally:
-            slot.tabs.pop(key, None)
-            with contextlib.suppress(Exception):
-                targets = await slot.cdp_client.list_targets()
-                pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page"]
-                if len(pages) <= 1:
-                    new_blank = await slot.cdp_client.create_tab(chat_url)
-                    if new_blank:
-                        bsid = await slot.cdp_client.attach_to_target(new_blank)
-                        await install_auto_allow_via_cdp(
-                            slot.cdp_client, self.app_names, session_id=bsid
+                    await self._wait_tab_idle(slot.cdp_client, tab.session_id, max_wait_s=5.0)
+                captured_cid = None
+                with contextlib.suppress(Exception):
+                    captured_cid = await self.capture_tab_chat_id(slot, tab)
+                if captured_cid and self.auto_delete_task_chats:
+                    with contextlib.suppress(Exception):
+                        if hasattr(slot.cdp_client, "activate_target"):
+                            await slot.cdp_client.activate_target(tab.target_id)
+                        await self._delete_whitelisted_chat_in_session(
+                            slot, captured_cid, session_id=tab.session_id
                         )
-                await slot.cdp_client.close_tab(tab.target_id)
+            finally:
+                slot.tabs.pop(key, None)
+                with contextlib.suppress(Exception):
+                    targets = await slot.cdp_client.list_targets()
+                    pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page"]
+                    if len(pages) <= 1:
+                        new_blank = await slot.cdp_client.create_tab(chat_url)
+                        if new_blank:
+                            bsid = await slot.cdp_client.attach_to_target(new_blank)
+                            await install_auto_allow_via_cdp(
+                                slot.cdp_client, self.app_names, session_id=bsid
+                            )
+                    await slot.cdp_client.close_tab(tab.target_id)
+
+        if hold_ui_lock:
+            async with slot.ui_lock:
+                await _do_close()
+        else:
+            await _do_close()
         return True
 
     async def _evict_idle_tabs_for_capacity(
@@ -834,7 +913,9 @@ class MultiAccountWorkerPool:
         for k, t in idle_entries:
             if len(slot.tabs) < self.max_concurrent_tabs_per_account:
                 break
-            await self.close_task_tab(aid, t.project_id, t.task_id, chat_url=chat_url)
+            await self.close_task_tab(
+                aid, t.project_id, t.task_id, chat_url=chat_url, hold_ui_lock=False
+            )
             slot.tabs.pop(k, None)
             evicted += 1
         return evicted
@@ -1096,12 +1177,17 @@ class MultiAccountWorkerPool:
                 if (old_tab is not None and old_tab.tab_key)
                 else self.tab_key_for(capsule.project_id, capsule.task_id)
             )
-            # Open replacement tab first so browser stays alive, then delete old chat in-place on old_tab before closing!
-            new_tid = await slot.cdp_client.create_tab(chat_url)
+            # Open replacement tab in background so old_tab keeps focus while deleting its chat in-place!
+            try:
+                new_tid = await slot.cdp_client.create_tab(chat_url, background=True)
+            except TypeError:
+                new_tid = await slot.cdp_client.create_tab(chat_url)
             if old_tab is not None:
                 await self._wait_tab_idle(slot.cdp_client, old_tab.session_id, max_wait_s=5.0)
                 old_cid = await self.capture_tab_chat_id(slot, old_tab)
                 if old_cid and self.auto_delete_task_chats:
+                    with contextlib.suppress(Exception):
+                        await slot.cdp_client.activate_target(old_tab.target_id)
                     await self._delete_whitelisted_chat_in_session(
                         slot, old_cid, session_id=old_tab.session_id
                     )
