@@ -56,6 +56,7 @@ from gembridge.core.models import (
     ModelSelectionMode,
     PermissionMode,
     TunnelConfig,
+    WorkspaceRoot,
 )
 from gembridge.core.security import redact_secrets
 from gembridge.core.snapshots import CASSnapshotStore
@@ -771,6 +772,37 @@ def attach_ui(
             runtime_cfg.hub_key = hub.auth.hub_key
             runtime_cfg.worker_keys = dict(hub.auth.worker_keys)
             cfg_store.save(runtime_cfg)
+
+    def _persist_auto_workspace(bid: str, canon: Path, perm: PermissionMode) -> None:
+        if cfg_store is None or not bid.startswith("ws-"):
+            return
+        for existing in runtime_cfg.backends:
+            if existing.backend_id == bid:
+                if existing.permission_mode != perm:
+                    existing.permission_mode = perm
+                    _save_cfg()
+                return
+        runtime_cfg.backends.append(
+            BackendConfig(
+                backend_id=bid,
+                kind="local",
+                label=canon.name or bid,
+                roots=[
+                    WorkspaceRoot(
+                        root_id="main",
+                        path=str(canon),
+                        label=canon.name,
+                        read_only=False,
+                        is_primary=True,
+                    )
+                ],
+                permission_mode=perm,
+                full_access=False,
+            )
+        )
+        _save_cfg()
+
+    hub.on_workspace_ensured = _persist_auto_workspace
 
     def _sync_account_cfg(account_cfg: AccountSlotConfig) -> None:
         for idx, existing in enumerate(runtime_cfg.accounts):

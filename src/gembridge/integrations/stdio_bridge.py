@@ -314,7 +314,10 @@ class StdioHubBridge:
             ]
             self._workspace_probed = False
 
-    async def _ensure_auto_backend_id(self) -> str | None:
+    async def _ensure_auto_backend_id(self, *, force: bool = False) -> str | None:
+        if force:
+            self._auto_backend_id = None
+            self._workspace_probed = False
         if self._auto_backend_id:
             return self._auto_backend_id
         if self._workspace_probed or not self._candidate_roots:
@@ -427,6 +430,31 @@ class StdioHubBridge:
 
         return await self._with_local_heal(_op)
 
+    async def _call_hub_tool_with_workspace_heal(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        auto_selected: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return await self._call_hub_tool(name, arguments)
+        except RuntimeError as exc:
+            bid = str(arguments.get("backend_id") or "")
+            can_reheal = bool(self._candidate_roots) and (
+                auto_selected
+                or (self._auto_backend_id is not None and bid == self._auto_backend_id)
+                or bid.startswith("ws-")
+            )
+            if not can_reheal or "Unknown backend" not in str(exc):
+                raise
+            healed_bid = await self._ensure_auto_backend_id(force=True)
+            if not healed_bid:
+                raise
+            retry_args = dict(arguments)
+            retry_args["backend_id"] = healed_bid
+            return await self._call_hub_tool(name, retry_args)
+
     async def _wait_workers(
         self,
         task_ids: list[str],
@@ -468,12 +496,16 @@ class StdioHubBridge:
             sub_args = dict(args)
             raw_wait = sub_args.pop("wait_timeout_s", None)
             sub_args.setdefault("execution_mode", "auto")
+            auto_sel = False
             if not sub_args.get("backend_id"):
                 auto_bid = await self._ensure_auto_backend_id()
                 if auto_bid:
                     sub_args["backend_id"] = auto_bid
+                    auto_sel = True
             routed_preview = classify_execution_mode(sub_args)
-            res = await self._call_hub_tool("dispatch_autonomous_mission", sub_args)
+            res = await self._call_hub_tool_with_workspace_heal(
+                "dispatch_autonomous_mission", sub_args, auto_selected=auto_sel
+            )
             env_stamp = {
                 "pipeline": "pipeline_1_host",
                 "host_env": self.host_env,
@@ -522,10 +554,14 @@ class StdioHubBridge:
                 sub_args.setdefault("execution_mode", default_mode)
                 if default_dur is not None and "expected_duration_s" not in sub_args:
                     sub_args["expected_duration_s"] = default_dur
+                auto_sub = False
                 if backend_id and "backend_id" not in sub_args:
                     sub_args["backend_id"] = backend_id
+                    auto_sub = not bool(args.get("backend_id"))
                 preview_mode = classify_execution_mode(sub_args)
-                one = await self._call_hub_tool("dispatch_autonomous_mission", sub_args)
+                one = await self._call_hub_tool_with_workspace_heal(
+                    "dispatch_autonomous_mission", sub_args, auto_selected=auto_sub
+                )
                 results.append(one)
                 actual_modes.append(str(one.get("execution_mode") or preview_mode))
                 if (
@@ -577,12 +613,26 @@ class StdioHubBridge:
             auto_bid = await self._ensure_auto_backend_id()
 
             async def _op_accounts() -> dict[str, Any]:
+                nonlocal auto_bid
                 async with self._client() as client:
                     hr = await client.get("/health", headers=self._auth_headers())
                     hr.raise_for_status()
                     health = hr.json()
                     acct_resp = await client.get("/api/accounts", headers=self._auth_headers())
                     accounts = acct_resp.json() if acct_resp.status_code == 200 else []
+                live_ws = health.get("workspaces") if isinstance(health, dict) else None
+                if (
+                    self._candidate_roots
+                    and isinstance(live_ws, list)
+                    and (not auto_bid or auto_bid not in live_ws)
+                ):
+                    re_bid = await self._ensure_auto_backend_id(force=True)
+                    if re_bid:
+                        auto_bid = re_bid
+                        async with self._client() as client:
+                            hr2 = await client.get("/health", headers=self._auth_headers())
+                            if hr2.status_code == 200:
+                                health = hr2.json()
                 return {
                     "health": health,
                     "accounts": accounts,
@@ -596,11 +646,15 @@ class StdioHubBridge:
             return await self._with_local_heal(_op_accounts)
         if name == "rollback_worker_changes":
             rb_args = dict(args)
+            auto_rb = False
             if not rb_args.get("backend_id"):
                 auto_bid = await self._ensure_auto_backend_id()
                 if auto_bid:
                     rb_args["backend_id"] = auto_bid
-            return await self._call_hub_tool("rollback_changeset", rb_args)
+                    auto_rb = True
+            return await self._call_hub_tool_with_workspace_heal(
+                "rollback_changeset", rb_args, auto_selected=auto_rb
+            )
         if name == "cancel_worker_task":
             task_id = str(args.get("task_id") or "").strip()
             if not task_id:

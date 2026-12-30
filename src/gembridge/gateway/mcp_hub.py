@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -232,6 +234,7 @@ class GemBridgeHub:
         self.task_store.add_state_listener(self.record_event)
         if self.auth.event_listener is None:
             self.auth.set_event_listener(self.record_event)
+        self.on_workspace_ensured: Callable[[str, Path, PermissionMode], None] | None = None
 
     def _effective_workspace_permission_mode(self) -> PermissionMode:
         """Resolve permission mode for auto-registered workspaces, never inheriting read-only Demo."""
@@ -251,6 +254,13 @@ class GemBridgeHub:
         if not canon.is_dir():
             raise ValueError(f"Workspace directory does not exist: {canon}")
         perm = self._effective_workspace_permission_mode()
+
+        def _notify_ensured(ensured_bid: str) -> None:
+            cb = self.on_workspace_ensured
+            if cb is not None and ensured_bid.startswith("ws-"):
+                with contextlib.suppress(Exception):
+                    cb(ensured_bid, canon, perm)
+
         for bid, be in self.backends.items():
             if not isinstance(be, LocalBackend):
                 continue
@@ -258,6 +268,7 @@ class GemBridgeHub:
             if not r_cfg.read_only and r_canon == canon:
                 if bid.startswith("ws-") and self.permission_mode is not None:
                     be.policy.mode = perm
+                _notify_ensured(bid)
                 return {"backend_id": bid, "path": str(canon), "created": False}
 
         slug = re.sub(r"[^a-z0-9]+", "-", canon.name.lower()).strip("-")[:20] or "root"
@@ -269,10 +280,12 @@ class GemBridgeHub:
                 permission_mode=perm,
                 output_max_bytes=self.output_max_bytes,
             )
+            _notify_ensured(bid)
             return {"backend_id": bid, "path": str(canon), "created": True}
         existing = self.backends[bid]
         if isinstance(existing, LocalBackend) and self.permission_mode is not None:
             existing.policy.mode = perm
+        _notify_ensured(bid)
         return {"backend_id": bid, "path": str(canon), "created": False}
 
     def record_event(self, event: str, payload: dict[str, Any]) -> None:
