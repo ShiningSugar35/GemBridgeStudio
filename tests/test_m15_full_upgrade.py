@@ -578,7 +578,7 @@ async def test_m2_oauth_grace_persistence_delete_mcp_204_session_rotation_and_re
 
 async def test_m3_silent_usage_graphql_and_dom_dual_channel_and_15min_throttle() -> None:
     assert USAGE_REFRESH_INTERVAL_S == 900.0
-    assert USAGE_STALE_MAX_S == 1800.0
+    assert USAGE_STALE_MAX_S == 7200.0
 
     gql_payload = {
         "data": {
