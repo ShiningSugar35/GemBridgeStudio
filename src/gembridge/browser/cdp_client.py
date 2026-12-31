@@ -1654,6 +1654,56 @@ class CDPClient:
                 }
         return raw
 
+    async def probe_conversation_gembridge_task_id(
+        self,
+        chat_id: str,
+        *,
+        session_id: str | None = None,
+    ) -> str | None:
+        """Open /app/<chat_id> and return T_<8hex> ONLY if message body proves GemBridge created it."""
+        cid = str(chat_id or "").strip()
+        if not is_valid_gemini_chat_id(cid):
+            return None
+        sid = self._effective_session(session_id)
+        await self.send(
+            "Page.navigate",
+            {"url": f"https://gemini.google.com/app/{cid}"},
+            session_id=sid,
+        )
+        await self.wait_for_page_ready(session_id=sid, timeout_s=5.0)
+        cid_json = json.dumps(cid, ensure_ascii=True)
+        js = (
+            "(async () => {"
+            "  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));"
+            f"  const expectedCid = {cid_json};"
+            "  const dl = Date.now() + 2600;"
+            "  while (Date.now() < dl) {"
+            "    const p = (location.pathname || '').replace(/\\/+$/, '');"
+            "    if (p === '/app' || /^\\/u\\/\\d+\\/app$/.test(p)) return '__NOT_FOUND__';"
+            "    const hasTurn = Boolean(document.querySelector("
+            "      'user-query, model-response, [data-message-id], message-content, .conversation-turn'"
+            "    ));"
+            "    const mainEl = document.querySelector('main, chat-window, infinite-scroller.chat-history') || document.body;"
+            "    const txt = (mainEl ? (mainEl.innerText || '') : '');"
+            "    const m1 = txt.match(/get_pending_task\\s*\\(\\s*task_id\\s*=\\s*['\\\"](T_[0-9a-fA-F]{8})['\\\"]/);"
+            "    if (m1) return m1[1];"
+            "    const m2 = txt.match(/(?:领取任务|接力继续任务)\\s+#(T_[0-9a-fA-F]{8})\\b/);"
+            "    if (m2) return m2[1];"
+            "    const m3 = txt.match(/relay_main_agent\\s*\\([^)]*relay_id\\s*=\\s*['\\\"]([A-Za-z0-9_-]+)['\\\"]/);"
+            "    if (m3) return 'relay_' + m3[1];"
+            "    if (hasTurn && txt.trim().length > 12 && p.endsWith('/app/' + expectedCid)) return '__PERSONAL__';"
+            "    await sleep(160);"
+            "  }"
+            "  return '__UNLOADED__';"
+            "})()"
+        )
+        raw = await asyncio.wait_for(self.evaluate_js(js, session_id=sid), timeout=4.0)
+        if raw == "__PERSONAL__":
+            return None
+        if isinstance(raw, str) and raw:
+            return raw
+        return "__UNLOADED__"
+
     async def scan_sidebar_conversations(
         self,
         *,
@@ -1830,7 +1880,7 @@ class CDPClient:
                 "    }"
                 "    return best;"
                 "  };"
-                "  const clickDeleteInOpenMenu = async () => {"
+                "  const clickDeleteInOpenMenu = async (expectDomLink) => {"
                 "    let delItem = null;"
                 "    const menuDl = Math.min(deadline, Date.now() + 650);"
                 "    while (Date.now() < menuDl && !delItem) {"
@@ -1862,11 +1912,19 @@ class CDPClient:
                 "    }"
                 "    if (!confirmBtn || typeof confirmBtn.click !== 'function') return 'confirm_button_not_found';"
                 "    confirmBtn.click();"
+                "    const isGone = () => expectDomLink ? (!findAnyDomLink()) : (!findAnyDomLink() && !isCurrentChat());"
                 "    while (Date.now() < deadline) {"
                 "      await sleep(120);"
-                "      if (!findAnyDomLink() && !isCurrentChat()) return 'deleted';"
+                "      if (isGone()) {"
+                "        await sleep(750);"
+                "        return 'deleted';"
+                "      }"
                 "    }"
-                "    return (!findAnyDomLink()) ? 'deleted' : 'still_present_after_confirm';"
+                "    if (isGone()) {"
+                "      await sleep(750);"
+                "      return 'deleted';"
+                "    }"
+                "    return 'still_present_after_confirm';"
                 "  };"
                 "  if (isCurrentChat()) {"
                 "    const topBtn = document.querySelector("
@@ -1877,7 +1935,7 @@ class CDPClient:
                 "    );"
                 "    if (topBtn && !topBtn.closest('bard-sidenav, side-navigation-v2') && typeof topBtn.click === 'function') {"
                 "      topBtn.click();"
-                "      const topRes = await clickDeleteInOpenMenu();"
+                "      const topRes = await clickDeleteInOpenMenu(false);"
                 "      if (topRes === 'deleted') return { deleted: true, status: 'deleted', chat_id: chatId };"
                 "    }"
                 "  }"
@@ -1952,14 +2010,14 @@ class CDPClient:
                 "    return { deleted: false, status: 'more_button_not_found', chat_id: chatId };"
                 "  }"
                 "  moreBtn.click();"
-                "  const sideRes = await clickDeleteInOpenMenu();"
+                "  const sideRes = await clickDeleteInOpenMenu(true);"
                 "  if (sideRes === 'deleted') return { deleted: true, status: 'deleted', chat_id: chatId };"
                 "  return { deleted: false, status: sideRes || 'delete_menu_item_not_found', chat_id: chatId };"
                 "})()"
             )
             res = await asyncio.wait_for(
                 self.evaluate_js(js, session_id=sid),
-                timeout=max(1.2, float(timeout_s) + 0.8),
+                timeout=max(2.0, float(timeout_s) + 1.8),
             )
             if isinstance(res, dict):
                 return res
