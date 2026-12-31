@@ -198,6 +198,24 @@ class MultiAccountWorkerPool:
                 self.on_chat_recorded(slot.config.account_id, tab.task_id, chat_id)
         return chat_id
 
+    async def _open_gc_tab(self, slot: WorkerSlotState) -> tuple[str, str | None]:
+        """Open a temporary /app GC tab with visibility lock installed before navigation so bard-sidenav hydrates."""
+        assert slot.cdp_client is not None
+        temp_tid = await slot.cdp_client.create_tab("about:blank")
+        if not temp_tid:
+            return "", None
+        sid = await slot.cdp_client.attach_to_target(temp_tid)
+        if not slot.visible:
+            await slot.cdp_client.install_visibility_lock(session_id=sid)
+        await slot.cdp_client.activate_target(temp_tid)
+        await slot.cdp_client.send(
+            "Page.navigate",
+            {"url": "https://gemini.google.com/app"},
+            session_id=sid,
+        )
+        await slot.cdp_client.wait_for_page_ready(session_id=sid, timeout_s=8.0)
+        return temp_tid, sid
+
     async def delete_recorded_chats(
         self,
         account_id: str,
@@ -248,18 +266,12 @@ class MultiAccountWorkerPool:
                 )
                 try:
                     if use_live_ws_tab:
-                        temp_tid = await slot.cdp_client.create_tab("https://gemini.google.com/app")
-                        if temp_tid:
-                            gc_sid = await slot.cdp_client.attach_to_target(temp_tid)
-                            await slot.cdp_client.activate_target(temp_tid)
-                            await slot.cdp_client.wait_for_page_ready(
-                                session_id=gc_sid, timeout_s=8.0
-                            )
+                        temp_tid, gc_sid = await self._open_gc_tab(slot)
                     for cid in valid_ids:
                         try:
                             if gc_sid is not None:
                                 res = await slot.cdp_client.delete_conversation(
-                                    cid, session_id=gc_sid, timeout_s=4.0
+                                    cid, session_id=gc_sid, timeout_s=4.5
                                 )
                                 if res.get("status") == "not_in_loaded_window":
                                     await slot.cdp_client.send(
@@ -281,7 +293,7 @@ class MultiAccountWorkerPool:
                                         }
                                     else:
                                         res = await slot.cdp_client.delete_conversation(
-                                            cid, session_id=gc_sid, timeout_s=4.0
+                                            cid, session_id=gc_sid, timeout_s=4.5
                                         )
                             else:
                                 res = await slot.cdp_client.delete_conversation(cid)
@@ -338,11 +350,7 @@ class MultiAccountWorkerPool:
             )
             try:
                 if use_live_ws_tab:
-                    temp_tid = await slot.cdp_client.create_tab("https://gemini.google.com/app")
-                    if temp_tid:
-                        sid = await slot.cdp_client.attach_to_target(temp_tid)
-                        await slot.cdp_client.activate_target(temp_tid)
-                        await slot.cdp_client.wait_for_page_ready(session_id=sid, timeout_s=8.0)
+                    temp_tid, sid = await self._open_gc_tab(slot)
                 items = await scan_fn(session_id=sid)
                 return list(items) if isinstance(items, list) else []
             finally:
