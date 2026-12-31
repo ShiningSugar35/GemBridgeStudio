@@ -68,8 +68,10 @@ class BackgroundMissionScheduler:
         supervisor: RalphLoopSupervisor | None = None,
         supervise_interval_s: float = 60.0,
         hibernate_interval_s: float = 30.0,
-        chat_gc_interval_s: float = 45.0,
-        chat_gc_batch_size: int = 8,
+        chat_gc_interval_s: float = 600.0,
+        chat_gc_batch_size: int = 3,
+        chat_reconcile_interval_s: float = 3600.0,
+        enable_body_probe_in_gc: bool = False,
         stuck_timeout_s: float | None = None,
         hard_handshake_timeout_s: float = HARD_HANDSHAKE_TIMEOUT_S,
         oauth_invalid_client_isolate_s: float = OAUTH_INVALID_CLIENT_ISOLATE_S,
@@ -97,6 +99,8 @@ class BackgroundMissionScheduler:
         self.hibernate_interval_s = max(0.1, float(hibernate_interval_s))
         self.chat_gc_interval_s = max(0.0, float(chat_gc_interval_s))
         self.chat_gc_batch_size = max(1, int(chat_gc_batch_size))
+        self.chat_reconcile_interval_s = max(30.0, float(chat_reconcile_interval_s))
+        self.enable_body_probe_in_gc = bool(enable_body_probe_in_gc)
         self.hard_handshake_timeout_s = max(1.0, float(hard_handshake_timeout_s))
         self.oauth_invalid_client_isolate_s = max(1.0, float(oauth_invalid_client_isolate_s))
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -295,7 +299,9 @@ class BackgroundMissionScheduler:
             if is_busy and len(slot.tabs) >= self.worker_pool.max_concurrent_tabs_per_account:
                 continue
             eff_interval = (
-                min(self.chat_gc_interval_s, 30.0) if is_busy else min(self.chat_gc_interval_s, 20.0)
+                max(self.chat_gc_interval_s, self.chat_gc_interval_s * 1.5)
+                if is_busy and self.chat_gc_interval_s >= 60.0
+                else self.chat_gc_interval_s
             )
             last_gc = self._last_chat_gc_by_account.get(aid, 0.0)
             if last_gc > 0.0 and (now - last_gc) < eff_interval:
@@ -307,7 +313,8 @@ class BackgroundMissionScheduler:
                 if (cid := extract_gemini_chat_id(t.chat_url))
             }
             need_reconcile = (not slot.hibernated) and (
-                (now - self._last_chat_reconcile_by_account.get(aid, -9999.0)) >= 90.0
+                (now - self._last_chat_reconcile_by_account.get(aid, -1e9))
+                >= self.chat_reconcile_interval_s
             )
             pending_cids = [
                 c
@@ -327,18 +334,19 @@ class BackgroundMissionScheduler:
                         recovered = self.hub.task_store.reconcile_sidebar_task_chats(
                             aid, sidebar_items, active_chat_ids=active_cids
                         )
-                        unclassified = self.hub.task_store.unclassified_sidebar_chats(
-                            aid, sidebar_items, active_chat_ids=active_cids, limit=5
-                        )
-                        if unclassified and hasattr(
+                        if self.enable_body_probe_in_gc and hasattr(
                             self.worker_pool, "probe_unrecorded_sidebar_chats"
                         ):
-                            probed = await self.worker_pool.probe_unrecorded_sidebar_chats(
-                                aid, unclassified
+                            unclassified = self.hub.task_store.unclassified_sidebar_chats(
+                                aid, sidebar_items, active_chat_ids=active_cids, limit=2
                             )
-                            recovered.extend(
-                                self.hub.task_store.apply_probed_sidebar_chats(aid, probed)
-                            )
+                            if unclassified:
+                                probed = await self.worker_pool.probe_unrecorded_sidebar_chats(
+                                    aid, unclassified
+                                )
+                                recovered.extend(
+                                    self.hub.task_store.apply_probed_sidebar_chats(aid, probed)
+                                )
                         if recovered:
                             self.hub.record_event(
                                 "chat_gc/reconciled",
@@ -355,15 +363,7 @@ class BackgroundMissionScheduler:
             if not pending_cids:
                 continue
             self._last_chat_gc_by_account[aid] = now
-            batch_limit = (
-                max(8, self.chat_gc_batch_size)
-                if is_busy
-                else max(12, self.chat_gc_batch_size)
-            )
-            if self.chat_gc_batch_size < 8:
-                # Honor small explicit batch_size overrides in unit tests
-                batch_limit = self.chat_gc_batch_size
-            batch = list(reversed(pending_cids))[:batch_limit]
+            batch = list(reversed(pending_cids))[: self.chat_gc_batch_size]
             with contextlib.suppress(Exception):
                 res = await self.worker_pool.delete_recorded_chats(
                     aid,
@@ -506,10 +506,28 @@ class BackgroundMissionScheduler:
                 if callable(reset_budget):
                     reset_budget(capsule.task_id)
                 res = await self.worker_pool.dispatch_task(account_id, capsule)
+                if res.get("status") == "needs_human":
+                    with contextlib.suppress(Exception):
+                        await self.worker_pool.close_task_tab(
+                            account_id, capsule.project_id, capsule.task_id
+                        )
+                    outcome = self._release_unclaimed_or_failed_dispatch(
+                        capsule,
+                        account_id,
+                        reason="google_human_verification_required",
+                        is_human_auth_block=True,
+                    )
+                    results.append(
+                        {
+                            "task_id": capsule.task_id,
+                            "account_id": account_id,
+                            "status": "needs_human",
+                            "failover": outcome,
+                        }
+                    )
+                    continue
                 disp_now = time.monotonic()
-                status = (
-                    "needs_human" if res.get("status") == "needs_human" else "dispatched"
-                )
+                status = "dispatched"
                 self._dispatched_tasks.add(capsule.task_id)
                 self._task_dispatched_at[capsule.task_id] = disp_now
                 self.supervisor.note_dispatched(capsule.task_id, at=disp_now)
@@ -577,9 +595,10 @@ class BackgroundMissionScheduler:
         *,
         reason: str,
         is_oauth_invalid_client: bool = False,
+        is_human_auth_block: bool = False,
         dispatched_at: float | None = None,
     ) -> str:
-        """Release slot quota immediately; reassign once to healthy alt account or fail fast."""
+        """Release slot quota immediately; reassign to healthy alt account or fail fast."""
         from gembridge.browser.usage_ops import slot_is_usable
 
         if capsule is None:
@@ -601,12 +620,20 @@ class BackgroundMissionScheduler:
         slot = self.worker_pool.slots.get(account_id)
         proven_healthy_since_dispatch = (
             not is_oauth_invalid_client
+            and not is_human_auth_block
             and slot is not None
             and disp_at is not None
             and slot.last_connector_ok_at >= float(disp_at)
         )
         if slot is not None:
-            if is_oauth_invalid_client:
+            if is_human_auth_block:
+                slot.needs_human = True
+                if not slot.needs_human_reason:
+                    slot.needs_human_reason = (
+                        "触发 Google 登录或异常流量验证（google.com/sorry），"
+                        "请点击『进入该gemini主页』完成人工验证后收回后台。"
+                    )
+            elif is_oauth_invalid_client:
                 slot.consecutive_unclaimed_handshakes += 1
                 slot.needs_human = True
                 slot.needs_human_reason = (
@@ -637,7 +664,12 @@ class BackgroundMissionScheduler:
         )
         if not same_account_retry_ok:
             excl.add(account_id)
-        if reassigned < 1 and (alt_usable or same_account_retry_ok):
+        max_hops = (
+            max(1, len(self.worker_pool.slots) - 1)
+            if is_human_auth_block
+            else 1
+        )
+        if reassigned < max_hops and (alt_usable or same_account_retry_ok):
             with self.hub.task_store._lock:
                 capsule.metadata["handshake_reassignments"] = str(reassigned + 1)
                 capsule.metadata["excluded_accounts"] = ",".join(sorted(excl))

@@ -1,0 +1,211 @@
+"""Regression tests for M27: chat GC throttling, google.com/sorry detection, and multi-hop failover."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+from gembridge.backends import LocalBackend
+from gembridge.browser.cdp_client import CDPClient
+from gembridge.browser.isolator import DesktopIsolator, IsolatedProcess
+from gembridge.browser.pool import AccountSlotConfig, MultiAccountWorkerPool
+from gembridge.core.models import WorkspaceRoot
+from gembridge.gateway import BackgroundMissionScheduler, CapabilityAuth, GemBridgeHub
+
+
+def test_check_needs_human_auth_detects_google_sorry_and_chinese_challenge() -> None:
+    captured: list[str] = []
+
+    async def handler(method: str, params: dict[str, Any] | None) -> dict[str, Any]:
+        if method == "Runtime.evaluate":
+            captured.append(str((params or {}).get("expression") or ""))
+            return {"result": {"value": True}}
+        return {}
+
+    cdp = CDPClient("ws://127.0.0.1:9320/ws", command_handler=handler)
+    assert asyncio.run(cdp.check_needs_human_auth()) is True
+    expr = captured[-1]
+    assert "google.com/sorry" in expr
+    assert "/sorry/" in expr
+    assert "recaptcha" in expr
+    assert "异常流量" in expr
+    assert "人机身份验证" in expr
+
+
+async def test_scheduler_defaults_to_low_frequency_gc_and_disables_background_body_probe(
+    tmp_path: Path,
+) -> None:
+    ws_dir = tmp_path / "repo"
+    ws_dir.mkdir()
+    be = LocalBackend([WorkspaceRoot(root_id="repo", path=str(ws_dir), is_primary=True)])
+    hub = GemBridgeHub({"local": be}, auth=CapabilityAuth(hub_key="k"), state_dir=tmp_path / "st")
+    pool = MultiAccountWorkerPool(storage_root=tmp_path / "browsers")
+
+    sched = BackgroundMissionScheduler(hub, pool)
+    assert sched.chat_gc_interval_s == 600.0
+    assert sched.chat_gc_batch_size == 3
+    assert sched.chat_reconcile_interval_s == 3600.0
+    assert sched.enable_body_probe_in_gc is False
+    await be.close()
+
+
+async def test_three_sorry_accounts_instant_failover_to_fourth_healthy_account(
+    tmp_path: Path,
+) -> None:
+    ws_dir = tmp_path / "repo"
+    ws_dir.mkdir()
+    be = LocalBackend([WorkspaceRoot(root_id="repo", path=str(ws_dir), is_primary=True)])
+    hub = GemBridgeHub({"local": be}, auth=CapabilityAuth(hub_key="k"), state_dir=tmp_path / "st")
+
+    class _AccountCDP(CDPClient):
+        def __init__(self, blocked: bool) -> None:
+            super().__init__("ws://127.0.0.1:9320/ws")
+            self._blocked = blocked
+
+        async def create_tab(self, url: str = "https://gemini.google.com/app", *, background: bool = False) -> str:
+            _ = (url, background)
+            return "t-1"
+
+        async def attach_to_target(self, target_id: str) -> str:
+            _ = target_id
+            return "sid-1"
+
+        async def install_visibility_lock(self, *, session_id: str | None = None) -> None:
+            _ = session_id
+
+        async def ensure_page_session(
+            self, target_id: str | None = None, *, require_app_page: bool = False
+        ) -> str | None:
+            _ = (target_id, require_app_page)
+            return "sid-1"
+
+        async def activate_target(self, target_id: str) -> None:
+            _ = target_id
+
+        async def wait_for_page_ready(
+            self, *, session_id: str | None = None, timeout_s: float = 12.0
+        ) -> bool:
+            _ = (session_id, timeout_s)
+            return True
+
+        async def check_needs_human_auth(self, *, session_id: str | None = None) -> bool:
+            _ = session_id
+            return self._blocked
+
+        async def detect_signed_in_email(self, *, session_id: str | None = None) -> str | None:
+            _ = session_id
+            return "ok@example.com"
+
+        async def prepare_session_mode(
+            self, *, execution_mode: str = "chat", session_id: str | None = None
+        ) -> dict[str, Any]:
+            _ = (execution_mode, session_id)
+            return {"mode": execution_mode}
+
+        async def select_highest_thinking_level(self, *, session_id: str | None = None) -> dict[str, Any]:
+            _ = session_id
+            return {"selected": True}
+
+        async def inject_task_trigger(
+            self, capsule: Any, *, app_name: str = "GemBridge", session_id: str | None = None
+        ) -> str:
+            _ = (app_name, session_id)
+            return f"@GemBridge #{capsule.task_id}"
+
+        async def is_generating(self, *, session_id: str | None = None) -> bool:
+            _ = session_id
+            return False
+
+        async def list_targets(self) -> list[dict[str, Any]]:
+            return [{"targetId": "t-1", "type": "page"}, {"targetId": "t-keep", "type": "page"}]
+
+        async def close_tab(self, target_id: str) -> None:
+            _ = target_id
+
+        async def send(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+    async def _factory(slot: Any) -> CDPClient:
+        return _AccountCDP(blocked=slot.config.account_id in {"account-1", "account-2", "account-3"})
+
+    pool = MultiAccountWorkerPool(cdp_factory=_factory, storage_root=tmp_path / "browsers")
+    for idx in (1, 2, 3, 4):
+        pool.register_account(
+            AccountSlotConfig(
+                account_id=f"account-{idx}",
+                email=f"a{idx}@example.com",
+                profile_dir=str(tmp_path / f"p{idx}"),
+            )
+        )
+
+    sched = BackgroundMissionScheduler(hub, pool, chat_gc_interval_s=0.0)
+    mission = hub.task_store.create_mission(instructions="verify multi-hop failover", backend_id="local")
+
+    # Hop through blocked accounts until landing on healthy account-4 without any 90s timeout
+    for _ in range(4):
+        await sched.dispatch_pending()
+        cap = hub.task_store.get_task(mission.task_id)
+        assert cap is not None
+        if cap.status == "dispatched" and cap.account_id == "account-4":
+            break
+
+    cap = hub.task_store.get_task(mission.task_id)
+    assert cap is not None
+    assert cap.status == "dispatched"
+    assert cap.account_id == "account-4"
+    for blocked_id in ("account-1", "account-2", "account-3"):
+        s = pool.slots[blocked_id]
+        assert s.needs_human is True
+        assert "google.com/sorry" in (s.needs_human_reason or "")
+        assert s.consecutive_unclaimed_handshakes == 0
+
+    await be.close()
+
+
+async def test_reclaim_to_background_resets_unclaimed_handshake_latch(tmp_path: Path) -> None:
+    class _DummyIsolator(DesktopIsolator):
+        async def switch_visibility(self, *args: Any, **kwargs: Any) -> IsolatedProcess:
+            _ = (args, kwargs)
+            return IsolatedProcess(pid=1234, mode="win_desktop", visible=False)
+
+    class _HealthyCDP(CDPClient):
+        def __init__(self) -> None:
+            super().__init__("ws://127.0.0.1:9320/ws")
+
+        async def ensure_page_session(
+            self, target_id: str | None = None, *, require_app_page: bool = False
+        ) -> str | None:
+            _ = (target_id, require_app_page)
+            return "sid-ok"
+
+        async def install_visibility_lock(self, *, session_id: str | None = None) -> None:
+            _ = session_id
+
+        async def send(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def graceful_close(self) -> None:
+            return None
+
+    async def _factory(_slot: Any) -> CDPClient:
+        return _HealthyCDP()
+
+    pool = MultiAccountWorkerPool(
+        isolator=_DummyIsolator(),
+        cdp_factory=_factory,
+        storage_root=tmp_path / "browsers",
+    )
+    slot = pool.register_account(
+        AccountSlotConfig(account_id="account-1", email="a1@example.com", profile_dir=str(tmp_path / "p1"))
+    )
+    slot.needs_human = True
+    slot.needs_human_reason = "GemBridge 连接器连续未响应"
+    slot.consecutive_unclaimed_handshakes = 3
+
+    updated = await pool.switch_account_visibility("account-1", visible=False)
+    assert updated.needs_human is False
+    assert updated.needs_human_reason is None
+    assert updated.consecutive_unclaimed_handshakes == 0

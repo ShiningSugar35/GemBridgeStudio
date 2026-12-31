@@ -314,13 +314,30 @@ class MultiAccountWorkerPool:
                 try:
                     if use_live_ws_tab:
                         temp_tid, gc_sid, gc_home_url = await self._open_gc_tab(slot)
+                        check_auth_fn = getattr(slot.cdp_client, "check_needs_human_auth", None)
+                        if callable(check_auth_fn) and await check_auth_fn(session_id=gc_sid):
+                            slot.needs_human = True
+                            slot.needs_human_reason = (
+                                "触发 Google 登录或异常流量验证（google.com/sorry），"
+                                "请点击『进入该gemini主页』完成人工验证后收回后台。"
+                            )
+                            return {
+                                "deleted": [],
+                                "not_found": [],
+                                "errors": [{"error": "needs_human_auth"}],
+                            }
+                    direct_nav_fallbacks = 0
                     for idx_cid, cid in enumerate(valid_ids):
                         try:
                             if gc_sid is not None:
                                 res = await slot.cdp_client.delete_conversation(
                                     cid, session_id=gc_sid, timeout_s=4.5
                                 )
-                                if res.get("status") in ("not_in_loaded_window", "sidebar_not_loaded"):
+                                if (
+                                    res.get("status") in ("not_in_loaded_window", "sidebar_not_loaded")
+                                    and direct_nav_fallbacks < 1
+                                ):
+                                    direct_nav_fallbacks += 1
                                     await slot.cdp_client.send(
                                         "Page.navigate",
                                         {"url": f"https://gemini.google.com/app/{cid}"},
@@ -776,6 +793,8 @@ class MultiAccountWorkerPool:
         slot.visible = visible
         if not visible:
             slot.needs_human = False
+            slot.needs_human_reason = None
+            slot.consecutive_unclaimed_handshakes = 0
         slot.last_active_at = time.monotonic()
         page_sid = await slot.cdp_client.ensure_page_session()
         if not visible:
@@ -1208,6 +1227,10 @@ class MultiAccountWorkerPool:
             await slot.cdp_client.wait_for_page_ready(session_id=sid)
             if await slot.cdp_client.check_needs_human_auth(session_id=sid):
                 slot.needs_human = True
+                slot.needs_human_reason = (
+                    "触发 Google 登录或异常流量验证（google.com/sorry），"
+                    "请点击『进入该gemini主页』完成人工验证后收回后台。"
+                )
                 capsule.status = "needs_human"
                 return {"status": "needs_human", "account_id": account_id}
 

@@ -1381,9 +1381,10 @@ class CDPClient:
         js = (
             "(() => {"
             "  const href = (location.href || '').toLowerCase();"
-            "  if (href.includes('accounts.google.com') || href.includes('/signin')) return true;"
+            "  if (href.includes('accounts.google.com') || href.includes('/signin') || href.includes('google.com/sorry') || href.includes('/sorry/')) return true;"
+            "  if (document.querySelector('iframe[src*=\"recaptcha\"], #recaptcha, form[action*=\"/sorry/\"]')) return true;"
             "  const txt = (document.body?.innerText || '').toLowerCase();"
-            "  if (txt.includes('verify you are human') || txt.includes('unusual traffic')) return true;"
+            "  if (txt.includes('verify you are human') || txt.includes('unusual traffic') || txt.includes('异常流量') || txt.includes('人机身份验证')) return true;"
             "  const hasAvatar = Boolean(document.querySelector("
             "    'a[aria-label*=\"@\"], button[aria-label*=\"@\"], a[href*=\"SignOutOptions\"]'"
             "  ));"
@@ -1477,6 +1478,8 @@ class CDPClient:
                 )
                 if isinstance(state, dict):
                     href = str(state.get("href") or "").lower()
+                    if "google.com/sorry" in href or "/sorry/" in href:
+                        return {"ok": False, "reason": "unusual_traffic_challenge", "text": ""}
                     if "accounts.google.com" in href or "/signin" in href:
                         return {"ok": False, "reason": "login_required", "text": ""}
                     gql_list = state.get("gql") or []
