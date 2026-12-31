@@ -286,16 +286,20 @@ async def _fetch_slot_usage_once(pool: MultiAccountWorkerPool, slot: WorkerSlotS
     async with slot.ui_lock:
         page_sid = await slot.cdp_client.ensure_page_session()
         await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
+        check_auth_fn = getattr(slot.cdp_client, "check_needs_human_auth", None)
+        if callable(check_auth_fn) and await check_auth_fn(session_id=page_sid):
+            slot.needs_human = True
+            slot.needs_human_reason = (
+                "触发 Google 登录或异常流量验证（google.com/sorry），"
+                "请点击『进入该gemini主页』完成人工验证后收回后台。"
+            )
+            return UsageSnapshot(**_previous_fields(slot.usage), ok=False, error="human verification required")
         detected_email = await slot.cdp_client.detect_signed_in_email(session_id=page_sid)
         if detected_email:
             slot.config.email = detected_email
             if getattr(slot, "consecutive_unclaimed_handshakes", 0) < 2:
                 slot.needs_human = False
                 slot.needs_human_reason = None
-        elif await slot.cdp_client.check_needs_human_auth(session_id=page_sid):
-            slot.needs_human = True
-            slot.needs_human_reason = "该账号需要重新登录或完成 Google 安全验证。"
-            return UsageSnapshot(**_previous_fields(slot.usage), ok=False, error="login required")
         raw = await slot.cdp_client.fetch_usage_limits(session_id=page_sid)
     return raw if isinstance(raw, dict) else {"ok": False, "reason": "invalid_result"}
 
@@ -359,7 +363,14 @@ async def refresh_usage(
             slot.usage = UsageSnapshot(**_previous_fields(previous), ok=False, error=snap.error)
             return slot.usage
         reason = str(raw.get("reason") or "usage page unavailable")
-        if reason == "login_required":
+        if reason == "unusual_traffic_challenge":
+            slot.needs_human = True
+            slot.needs_human_reason = (
+                "触发 Google 异常流量验证（google.com/sorry），"
+                "请点击『进入该gemini主页』完成人工验证后收回后台。"
+            )
+            reason = "unusual traffic verification required"
+        elif reason == "login_required":
             slot.needs_human = True
             slot.needs_human_reason = "该账号需要重新登录或完成 Google 安全验证。"
             reason = "login required"
