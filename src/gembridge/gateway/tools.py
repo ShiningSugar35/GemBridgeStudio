@@ -149,7 +149,11 @@ class TaskRuntimeStore:
         self._client_task_map: dict[str, set[str]] = {}
         self._main_relays: dict[str, dict[str, Any]] = {}
         self._chat_history_path = (state_dir / "task_chat_history.json") if state_dir is not None else None
+        self._personal_chats_path = (
+            (state_dir / "verified_personal_chats.json") if state_dir is not None else None
+        )
         self._task_chats: list[dict[str, Any]] = []
+        self._verified_personal_chats: dict[str, set[str]] = {}
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._waiters_lock = threading.Lock()
         self._enqueue_listener: Callable[[TaskCapsule], None] | None = None
@@ -157,6 +161,27 @@ class TaskRuntimeStore:
         if self.runs_dir is not None:
             self._load_persisted_missions()
         self._load_chat_history()
+        self._load_personal_chats()
+
+    def _load_personal_chats(self) -> None:
+        if self._personal_chats_path is None or not self._personal_chats_path.is_file():
+            return
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            raw = json.loads(self._personal_chats_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._verified_personal_chats = {
+                    str(k): {str(x) for x in v if str(x).strip()}
+                    for k, v in raw.items()
+                    if isinstance(v, list)
+                }
+
+    def _persist_personal_chats(self) -> None:
+        if self._personal_chats_path is None:
+            return
+        serializable = {
+            k: sorted(v)[-1000:] for k, v in self._verified_personal_chats.items() if v
+        }
+        _atomic_json_write(self._personal_chats_path, serializable)
 
     def _load_chat_history(self) -> None:
         if self._chat_history_path is None or not self._chat_history_path.is_file():
@@ -321,6 +346,70 @@ class TaskRuntimeStore:
             if changed:
                 self._trim_task_chats_locked()
                 self._persist_chat_history()
+        return recovered
+
+    def unclassified_sidebar_chats(
+        self,
+        account_id: str,
+        sidebar_items: list[dict[str, str]],
+        *,
+        active_chat_ids: set[str] | None = None,
+        limit: int = 5,
+    ) -> list[str]:
+        """Return sidebar chat_ids not yet in task history and not already verified as personal."""
+        aid = str(account_id or "").strip()
+        if not aid or not sidebar_items or limit <= 0:
+            return []
+        active = active_chat_ids or set()
+        out: list[str] = []
+        with self._lock:
+            known = {
+                str(e.get("chat_id"))
+                for e in self._task_chats
+                if e.get("account_id") == aid and e.get("chat_id")
+            }
+            personal = self._verified_personal_chats.get(aid, set())
+            for item in sidebar_items:
+                if not isinstance(item, dict):
+                    continue
+                cid = str(item.get("chat_id") or "").strip()
+                if not cid or cid in active or cid in known or cid in personal or cid in out:
+                    continue
+                out.append(cid)
+                if len(out) >= limit:
+                    break
+        return out
+
+    def apply_probed_sidebar_chats(
+        self,
+        account_id: str,
+        probe_results: dict[str, str | None],
+    ) -> list[str]:
+        """Record body-verified GemBridge task chats and cache verified personal chats permanently."""
+        aid = str(account_id or "").strip()
+        if not aid or not probe_results:
+            return []
+        recovered: list[str] = []
+        personal_changed = False
+        for cid, matched in probe_results.items():
+            if not cid or matched == "__UNLOADED__":
+                continue
+            if matched is None or matched == "__NOT_FOUND__":
+                with self._lock:
+                    bucket = self._verified_personal_chats.setdefault(aid, set())
+                    if cid not in bucket:
+                        bucket.add(cid)
+                        personal_changed = True
+                continue
+            self.record_task_chat(aid, matched, cid)
+            with self._lock:
+                cap = self._tasks.get(matched)
+                in_flight = cap is not None and cap.status in IN_FLIGHT_TASK_STATUSES
+            if not in_flight and cid not in recovered:
+                recovered.append(cid)
+        if personal_changed:
+            with self._lock:
+                self._persist_personal_chats()
         return recovered
 
     def set_enqueue_listener(self, listener: Callable[[TaskCapsule], None] | None) -> None:

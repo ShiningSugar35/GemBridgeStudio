@@ -78,6 +78,8 @@ class BackgroundMissionScheduler:
         self.worker_pool = worker_pool
         if getattr(self.worker_pool, "running_task_provider", None) is None:
             self.worker_pool.running_task_provider = self.hub.task_store.running_tasks
+        if getattr(self.worker_pool, "on_chat_recorded", None) is None:
+            self.worker_pool.on_chat_recorded = self.hub.task_store.record_task_chat
         if supervisor is None:
             from gembridge.browser.pool import RalphLoopSupervisor
 
@@ -127,6 +129,12 @@ class BackgroundMissionScheduler:
                 c_slot = self.worker_pool.slots.get(claimed_aid)
                 if c_slot is not None:
                     c_slot.note_connector_ok()
+                proj_id = str((cap.project_id if cap else payload.get("project_id")) or "default")
+                if self._loop is not None and not self._stop_flag:
+                    with contextlib.suppress(RuntimeError):
+                        self._loop.call_soon_threadsafe(
+                            self._schedule_chat_capture, claimed_aid, proj_id, tid, 0.2
+                        )
             iv = compute_base_supervise_interval_s(cap)
             self._current_interval[tid] = iv
             self._next_check_at[tid] = time.monotonic() + iv
@@ -154,6 +162,23 @@ class BackgroundMissionScheduler:
                         pass
                 else:
                     self.notify()
+
+    def _schedule_chat_capture(
+        self,
+        account_id: str,
+        project_id: str,
+        task_id: str,
+        delay_s: float = 0.0,
+    ) -> None:
+        async def _capture() -> None:
+            if delay_s > 0.0:
+                await asyncio.sleep(delay_s)
+            cap_fn = getattr(self.worker_pool, "capture_task_chat_id", None)
+            if callable(cap_fn):
+                with contextlib.suppress(Exception):
+                    await cap_fn(account_id, project_id, task_id)
+
+        asyncio.create_task(_capture(), name=f"gembridge-chat-cap-{task_id}")
 
     def _schedule_tab_gc(self, account_id: str, project_id: str, task_id: str) -> None:
         async def _gc_and_wake() -> None:
@@ -270,7 +295,7 @@ class BackgroundMissionScheduler:
             if is_busy and len(slot.tabs) >= self.worker_pool.max_concurrent_tabs_per_account:
                 continue
             eff_interval = (
-                max(self.chat_gc_interval_s, 60.0) if is_busy else self.chat_gc_interval_s
+                min(self.chat_gc_interval_s, 30.0) if is_busy else min(self.chat_gc_interval_s, 20.0)
             )
             last_gc = self._last_chat_gc_by_account.get(aid, 0.0)
             if last_gc > 0.0 and (now - last_gc) < eff_interval:
@@ -282,7 +307,7 @@ class BackgroundMissionScheduler:
                 if (cid := extract_gemini_chat_id(t.chat_url))
             }
             need_reconcile = (not slot.hibernated) and (
-                (now - self._last_chat_reconcile_by_account.get(aid, -9999.0)) >= 120.0
+                (now - self._last_chat_reconcile_by_account.get(aid, -9999.0)) >= 90.0
             )
             pending_cids = [
                 c
@@ -302,6 +327,18 @@ class BackgroundMissionScheduler:
                         recovered = self.hub.task_store.reconcile_sidebar_task_chats(
                             aid, sidebar_items, active_chat_ids=active_cids
                         )
+                        unclassified = self.hub.task_store.unclassified_sidebar_chats(
+                            aid, sidebar_items, active_chat_ids=active_cids, limit=5
+                        )
+                        if unclassified and hasattr(
+                            self.worker_pool, "probe_unrecorded_sidebar_chats"
+                        ):
+                            probed = await self.worker_pool.probe_unrecorded_sidebar_chats(
+                                aid, unclassified
+                            )
+                            recovered.extend(
+                                self.hub.task_store.apply_probed_sidebar_chats(aid, probed)
+                            )
                         if recovered:
                             self.hub.record_event(
                                 "chat_gc/reconciled",
@@ -319,8 +356,13 @@ class BackgroundMissionScheduler:
                 continue
             self._last_chat_gc_by_account[aid] = now
             batch_limit = (
-                min(4, self.chat_gc_batch_size) if is_busy else self.chat_gc_batch_size
+                max(8, self.chat_gc_batch_size)
+                if is_busy
+                else max(12, self.chat_gc_batch_size)
             )
+            if self.chat_gc_batch_size < 8:
+                # Honor small explicit batch_size overrides in unit tests
+                batch_limit = self.chat_gc_batch_size
             batch = list(reversed(pending_cids))[:batch_limit]
             with contextlib.suppress(Exception):
                 res = await self.worker_pool.delete_recorded_chats(
@@ -483,6 +525,15 @@ class BackgroundMissionScheduler:
                     status=status,
                     checkpoint_action=str(res.get("status") or "dispatched"),
                 )
+                if self._loop is not None and not self._stop_flag:
+                    with contextlib.suppress(RuntimeError):
+                        self._loop.call_soon_threadsafe(
+                            self._schedule_chat_capture,
+                            account_id,
+                            capsule.project_id,
+                            capsule.task_id,
+                            8.0,
+                        )
                 results.append({"task_id": capsule.task_id, **res})
             except Exception as exc:  # noqa: BLE001
                 if "reached max_concurrent_tabs_per_account" in str(exc):
