@@ -1689,13 +1689,19 @@ class CDPClient:
             "    return null;"
             "  };"
             "  if (visLinks().length === 0) {"
-            "    const openBtn = findOpenSidebarBtn();"
-            "    if (openBtn && typeof openBtn.click === 'function') {"
-            "      openBtn.click();"
-            "      const dl = Date.now() + 1800;"
-            "      while (Date.now() < dl && visLinks().length === 0) await sleep(120);"
+            "    let clickedOpen = false;"
+            "    const dl = Date.now() + 2200;"
+            "    while (Date.now() < dl && visLinks().length === 0) {"
+            "      if (!clickedOpen) {"
+            "        const openBtn = findOpenSidebarBtn();"
+            "        if (openBtn && typeof openBtn.click === 'function') {"
+            "          openBtn.click();"
+            "          clickedOpen = true;"
+            "        }"
+            "      }"
             "      await sleep(120);"
             "    }"
+            "    if (visLinks().length > 0) await sleep(100);"
             "  }"
             "  const seen = new Map();"
             "  const harvest = () => {"
@@ -1752,8 +1758,15 @@ class CDPClient:
         sid = session_id
         try:
             if sid is None and self._handler is None and self._ws is not None and self._default_session_id is None:
-                created_tid = await self.create_tab("https://gemini.google.com/app")
+                created_tid = await self.create_tab("about:blank")
                 sid = await self.attach_to_target(created_tid)
+                await self.install_visibility_lock(session_id=sid)
+                await self.activate_target(created_tid)
+                await self.send(
+                    "Page.navigate",
+                    {"url": "https://gemini.google.com/app"},
+                    session_id=sid,
+                )
                 await self.wait_for_page_ready(session_id=sid, timeout_s=8.0)
             else:
                 sid = self._effective_session(sid)
@@ -1870,15 +1883,19 @@ class CDPClient:
                 "  }"
                 "  let link = findLink();"
                 "  if (!link && visibleSidebarLinks().length === 0 && Date.now() < deadline) {"
-                "    const openBtn = findOpenSidebarBtn();"
-                "    if (openBtn && typeof openBtn.click === 'function') {"
-                "      openBtn.click();"
-                "      const openDl = Math.min(deadline - 250, Date.now() + 1900);"
-                "      while (Date.now() < openDl && visibleSidebarLinks().length === 0) {"
-                "        await sleep(120);"
+                "    let clickedOpen = false;"
+                "    const openDl = Math.min(deadline - 250, Date.now() + 2300);"
+                "    while (Date.now() < openDl && visibleSidebarLinks().length === 0) {"
+                "      if (!clickedOpen) {"
+                "        const openBtn = findOpenSidebarBtn();"
+                "        if (openBtn && typeof openBtn.click === 'function') {"
+                "          openBtn.click();"
+                "          clickedOpen = true;"
+                "        }"
                 "      }"
                 "      await sleep(120);"
                 "    }"
+                "    if (visibleSidebarLinks().length > 0) await sleep(100);"
                 "    link = findLink();"
                 "  }"
                 "  if (!link && visibleSidebarLinks().length === 0) {"
