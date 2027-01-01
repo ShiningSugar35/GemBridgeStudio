@@ -20,8 +20,21 @@ from gembridge.core.models import TaskCapsule
 logger = logging.getLogger(__name__)
 
 USAGE_REFRESH_INTERVAL_S = 900.0
+SORRY_COOLDOWN_RECHECK_S = 1800.0
 USAGE_STALE_MAX_S = 7200.0
 USAGE_REFRESH_TIMEOUT_S = 35.0
+
+
+def slot_is_sorry_cooldown_candidate(slot: WorkerSlotState) -> bool:
+    """Return True when slot is isolated solely by a temporary Google /sorry/ rate-limit."""
+    if not slot.config.enabled or slot.paused or not slot.needs_human:
+        return False
+    if int(getattr(slot, "consecutive_unclaimed_handshakes", 0)) >= 2:
+        return False
+    reason = str(getattr(slot, "needs_human_reason", "") or "").lower()
+    if "invalid_client" in reason or "连接器" in reason:
+        return False
+    return "google.com/sorry" in reason or "异常流量" in reason
 
 
 def slot_is_quota_exhausted(slot: WorkerSlotState) -> bool:
@@ -283,23 +296,29 @@ def _previous_fields(prev: UsageSnapshot | None) -> dict[str, Any]:
 
 async def _fetch_slot_usage_once(pool: MultiAccountWorkerPool, slot: WorkerSlotState) -> dict[str, Any] | UsageSnapshot:
     assert slot.cdp_client is not None
+    is_sorry_recheck = slot_is_sorry_cooldown_candidate(slot)
     async with slot.ui_lock:
         page_sid = await slot.cdp_client.ensure_page_session()
         await slot.cdp_client.wait_for_page_ready(session_id=page_sid, timeout_s=8.0)
         check_auth_fn = getattr(slot.cdp_client, "check_needs_human_auth", None)
-        if callable(check_auth_fn) and await check_auth_fn(session_id=page_sid):
+        if (
+            not is_sorry_recheck
+            and callable(check_auth_fn)
+            and await check_auth_fn(session_id=page_sid)
+        ):
             slot.needs_human = True
             slot.needs_human_reason = (
                 "触发 Google 登录或异常流量验证（google.com/sorry），"
                 "请点击『进入该gemini主页』完成人工验证后收回后台。"
             )
             return UsageSnapshot(**_previous_fields(slot.usage), ok=False, error="human verification required")
-        detected_email = await slot.cdp_client.detect_signed_in_email(session_id=page_sid)
-        if detected_email:
-            slot.config.email = detected_email
-            if getattr(slot, "consecutive_unclaimed_handshakes", 0) < 2:
-                slot.needs_human = False
-                slot.needs_human_reason = None
+        if not is_sorry_recheck:
+            detected_email = await slot.cdp_client.detect_signed_in_email(session_id=page_sid)
+            if detected_email:
+                slot.config.email = detected_email
+                if getattr(slot, "consecutive_unclaimed_handshakes", 0) < 2:
+                    slot.needs_human = False
+                    slot.needs_human_reason = None
         raw = await slot.cdp_client.fetch_usage_limits(session_id=page_sid)
     return raw if isinstance(raw, dict) else {"ok": False, "reason": "invalid_result"}
 

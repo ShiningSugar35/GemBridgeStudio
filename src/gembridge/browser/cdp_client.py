@@ -1534,7 +1534,10 @@ class CDPClient:
             return await self._fetch_usage_via_dedicated_tab()
         # Mock handler compatibility in unit tests: try background target first; fallback to passive DOM read
         res_bg = await self._fetch_usage_via_dedicated_tab(timeout_s=1.0)
-        if res_bg.get("ok") or res_bg.get("reason") == "login_required":
+        if res_bg.get("ok") or res_bg.get("reason") in (
+            "login_required",
+            "unusual_traffic_challenge",
+        ):
             return res_bg
         sid = self._effective_session(session_id)
         passive_js = (
