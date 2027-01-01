@@ -209,3 +209,110 @@ async def test_reclaim_to_background_resets_unclaimed_handshake_latch(tmp_path: 
     assert updated.needs_human is False
     assert updated.needs_human_reason is None
     assert updated.consecutive_unclaimed_handshakes == 0
+
+
+async def test_passive_30min_sorry_cooldown_recheck_auto_recovers_only_temporary_sorry_accounts(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    ws_dir = tmp_path / "repo"
+    ws_dir.mkdir()
+    be = LocalBackend([WorkspaceRoot(root_id="repo", path=str(ws_dir), is_primary=True)])
+    hub = GemBridgeHub({"local": be}, auth=CapabilityAuth(hub_key="k"), state_dir=tmp_path / "st")
+
+    clock = [1000.0]
+    monkeypatch.setattr("gembridge.gateway.scheduler.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("gembridge.browser.usage_ops.time.monotonic", lambda: clock[0])
+
+    google_still_blocking = [True]
+
+    class _PassiveRecheckCDP(CDPClient):
+        def __init__(self) -> None:
+            super().__init__("ws://127.0.0.1:9322/ws")
+
+        async def ensure_page_session(
+            self, target_id: str | None = None, *, require_app_page: bool = False
+        ) -> str | None:
+            _ = (target_id, require_app_page)
+            return "sid-stale-sorry"
+
+        async def wait_for_page_ready(
+            self, *, session_id: str | None = None, timeout_s: float = 8.0
+        ) -> bool:
+            _ = (session_id, timeout_s)
+            return True
+
+        async def check_needs_human_auth(self, *, session_id: str | None = None) -> bool:
+            _ = session_id
+            # Even if old default tab is still parked on stale /sorry/ URL,
+            # dedicated /usage check must decide whether Google has lifted the block!
+            return True
+
+        async def fetch_usage_limits(self, *, session_id: str | None = None) -> dict[str, Any]:
+            _ = session_id
+            if google_still_blocking[0]:
+                return {"ok": False, "reason": "unusual_traffic_challenge", "text": ""}
+            return {
+                "ok": True,
+                "text": "Current usage\n5% used Resets at 8:35 PM\nWeekly limit\n40% used Resets Jan 4",
+            }
+
+        async def install_visibility_lock(self, *, session_id: str | None = None) -> None:
+            _ = session_id
+
+        async def send(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def graceful_close(self) -> None:
+            return None
+
+    async def _factory(_slot: Any) -> CDPClient:
+        return _PassiveRecheckCDP()
+
+    pool = MultiAccountWorkerPool(cdp_factory=_factory, storage_root=tmp_path / "browsers")
+    s3 = pool.register_account(
+        AccountSlotConfig(account_id="account-3", email="a3@example.com", profile_dir=str(tmp_path / "p3"))
+    )
+    s3.needs_human = True
+    s3.needs_human_reason = "触发 Google 异常流量验证（google.com/sorry），请点击『进入该gemini主页』完成人工验证后收回后台。"
+    s3.last_usage_check = 1000.0
+
+    # Broken connector (consecutive_unclaimed_handshakes >= 2) must NEVER auto-clear!
+    s_broken = pool.register_account(
+        AccountSlotConfig(account_id="account-2", email="a2@example.com", profile_dir=str(tmp_path / "p2"))
+    )
+    s_broken.needs_human = True
+    s_broken.needs_human_reason = "GemBridge 连接器连续未响应（get_pending_task 未被调用）"
+    s_broken.consecutive_unclaimed_handshakes = 2
+    s_broken.last_usage_check = 1000.0
+
+    sched = BackgroundMissionScheduler(hub, pool, chat_gc_interval_s=0.0, sorry_recheck_interval_s=1800.0)
+    assert sched.sorry_recheck_interval_s == 1800.0
+
+    # 1) Inside 30-min cooldown (10 min elapsed): untouched, still needs_human
+    clock[0] = 1600.0
+    await sched.run_once()
+    assert s3.needs_human is True
+
+    # 2) At 30+ min while Google is still blocking: backs off cleanly for another 30 min
+    clock[0] = 2850.0
+    await sched.run_once()
+    assert s3.needs_human is True
+    assert s3.last_usage_check == 2850.0
+
+    # 3) Google lifts temporary IP block; before next 30-min window -> still waits patiently
+    google_still_blocking[0] = False
+    clock[0] = 3500.0
+    await sched.run_once()
+    assert s3.needs_human is True
+
+    # 4) Next 30-min window arrives -> passive /usage succeeds, account-3 auto-recovers!
+    clock[0] = 4700.0
+    await sched.run_once()
+    assert s3.needs_human is False
+    assert s3.needs_human_reason is None
+    assert s3.usage is not None and s3.usage.ok is True
+    assert s_broken.needs_human is True
+
+    await be.close()
+

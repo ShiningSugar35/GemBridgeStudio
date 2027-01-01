@@ -72,6 +72,7 @@ class BackgroundMissionScheduler:
         chat_gc_batch_size: int = 3,
         chat_reconcile_interval_s: float = 3600.0,
         enable_body_probe_in_gc: bool = False,
+        sorry_recheck_interval_s: float = 1800.0,
         stuck_timeout_s: float | None = None,
         hard_handshake_timeout_s: float = HARD_HANDSHAKE_TIMEOUT_S,
         oauth_invalid_client_isolate_s: float = OAUTH_INVALID_CLIENT_ISOLATE_S,
@@ -101,6 +102,7 @@ class BackgroundMissionScheduler:
         self.chat_gc_batch_size = max(1, int(chat_gc_batch_size))
         self.chat_reconcile_interval_s = max(30.0, float(chat_reconcile_interval_s))
         self.enable_body_probe_in_gc = bool(enable_body_probe_in_gc)
+        self.sorry_recheck_interval_s = max(0.0, float(sorry_recheck_interval_s))
         self.hard_handshake_timeout_s = max(1.0, float(hard_handshake_timeout_s))
         self.oauth_invalid_client_isolate_s = max(1.0, float(oauth_invalid_client_isolate_s))
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -111,6 +113,7 @@ class BackgroundMissionScheduler:
         self._last_hibernate = 0.0
         self._last_chat_gc_by_account: dict[str, float] = {}
         self._last_chat_reconcile_by_account: dict[str, float] = {}
+        self._last_sorry_recheck_by_account: dict[str, float] = {}
         self._dispatched_tasks: set[str] = set()
         self._task_dispatched_at: dict[str, float] = {}
         self._next_check_at: dict[str, float] = {}
@@ -246,12 +249,34 @@ class BackgroundMissionScheduler:
             refresh_usage,
             slot_is_connected,
             slot_is_quota_exhausted,
+            slot_is_sorry_cooldown_candidate,
             slot_reserve_percent,
         )
 
         now_mono = time.monotonic()
         for aid, slot in list(self.worker_pool.slots.items()):
             if not slot_is_connected(slot):
+                if self.sorry_recheck_interval_s > 0.0 and slot_is_sorry_cooldown_candidate(slot):
+                    anchor = max(
+                        slot.last_usage_check,
+                        self._last_sorry_recheck_by_account.get(aid, 0.0),
+                    )
+                    if anchor <= 0.0:
+                        # Stamp initial isolation anchor so we always wait a full cooldown window first
+                        self._last_sorry_recheck_by_account[aid] = now_mono
+                    elif (now_mono - anchor) >= self.sorry_recheck_interval_s:
+                        self._last_sorry_recheck_by_account[aid] = now_mono
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(
+                                refresh_usage(self.worker_pool, aid, wake_if_hibernated=True),
+                                timeout=40.0,
+                            )
+                        if not slot.needs_human:
+                            self._last_sorry_recheck_by_account.pop(aid, None)
+                            self.hub.record_event(
+                                "account/sorry_cooldown_recovered",
+                                {"account_id": aid},
+                            )
                 continue
             has_reserve = slot_reserve_percent(slot) > 0
             is_exhausted = slot_is_quota_exhausted(slot)
@@ -507,6 +532,7 @@ class BackgroundMissionScheduler:
                     reset_budget(capsule.task_id)
                 res = await self.worker_pool.dispatch_task(account_id, capsule)
                 if res.get("status") == "needs_human":
+                    self._last_sorry_recheck_by_account[account_id] = time.monotonic()
                     with contextlib.suppress(Exception):
                         await self.worker_pool.close_task_tab(
                             account_id, capsule.project_id, capsule.task_id
