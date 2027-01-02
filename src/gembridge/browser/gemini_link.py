@@ -116,6 +116,25 @@ async def open_gemini_page(
             return {"opened": "managed_profile", "filled": filled, "account_id": slot.config.account_id}
         except Exception as exc:  # noqa: BLE001
             fallback_reason = str(exc)[:200]
+    elif slot is not None and not slot.hibernated and not slot.visible and (
+        not getattr(slot, "tabs", None) or getattr(slot, "needs_human", False)
+    ) and hasattr(pool, "switch_account_visibility"):
+        try:
+            slot = await pool.switch_account_visibility(  # type: ignore[attr-defined]
+                slot.config.account_id, visible=True, start_url=url
+            )
+            assert slot.cdp_client is not None
+            sid = await slot.cdp_client.ensure_page_session()
+            await _wait_ready(slot.cdp_client, sid)
+            await install_auto_allow_via_cdp(slot.cdp_client, app_names, session_id=sid)
+            filled = False
+            if fill_text:
+                js = _FILL_CONNECTOR_JS.replace("__WANTED__", json.dumps(fill_text))
+                raw = await slot.cdp_client.evaluate_js(js, session_id=sid)
+                filled = bool(isinstance(raw, dict) and raw.get("filled"))
+            return {"opened": "managed_profile", "filled": filled, "account_id": slot.config.account_id}
+        except Exception as exc:  # noqa: BLE001
+            fallback_reason = str(exc)[:200]
     elif slot is None:
         fallback_reason = "no unpaused enabled Gemini account available; used system browser"
     else:

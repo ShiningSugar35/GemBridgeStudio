@@ -436,4 +436,65 @@ def test_spawn_detached_ignores_windows_winerror32_when_rotating_open_log(
     assert spawned == [["python", "-V"]]
 
 
+async def test_open_gemini_page_switches_hidden_awake_managed_slot_to_visible_instead_of_system_browser(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from gembridge.browser.gemini_link import open_gemini_page
+
+    sys_browser_calls: list[str] = []
+    monkeypatch.setattr(
+        "gembridge.browser.gemini_link.webbrowser.open",
+        lambda u: sys_browser_calls.append(u),
+    )
+
+    class _DummyIsolator(DesktopIsolator):
+        async def switch_visibility(self, *args: Any, **kwargs: Any) -> IsolatedProcess:
+            _ = (args, kwargs)
+            return IsolatedProcess(pid=4321, mode="visible", visible=True)
+
+    class _VisCDP(CDPClient):
+        def __init__(self) -> None:
+            super().__init__("ws://127.0.0.1:9322/ws")
+
+        async def ensure_page_session(
+            self, target_id: str | None = None, *, require_app_page: bool = False
+        ) -> str | None:
+            _ = (target_id, require_app_page)
+            return "sid-vis"
+
+        async def evaluate_js(self, expression: str, *, session_id: str | None = None) -> Any:
+            _ = (expression, session_id)
+            return "complete"
+
+        async def send(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def graceful_close(self) -> None:
+            return None
+
+    async def _factory(_slot: Any) -> CDPClient:
+        return _VisCDP()
+
+    pool = MultiAccountWorkerPool(
+        isolator=_DummyIsolator(),
+        cdp_factory=_factory,
+        storage_root=tmp_path / "browsers",
+    )
+    s3 = pool.register_account(
+        AccountSlotConfig(account_id="account-3", email="a3@example.com", profile_dir=str(tmp_path / "p3"))
+    )
+    s3.cdp_client = _VisCDP()
+    s3.hibernated = False
+    s3.visible = False
+    s3.needs_human = True
+
+    res = await open_gemini_page(pool, "https://gemini.google.com/app", account_id="account-3")
+    assert res["opened"] == "managed_profile"
+    assert res["account_id"] == "account-3"
+    assert s3.visible is True
+    assert sys_browser_calls == []
+
+
+
 
