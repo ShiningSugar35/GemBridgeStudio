@@ -404,3 +404,36 @@ async def test_refresh_usage_auto_heals_closed_ws_and_crashed_browser_for_reserv
     assert slot_is_usable(s1) is True
 
 
+def test_spawn_detached_ignores_windows_winerror32_when_rotating_open_log(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from types import SimpleNamespace
+
+    from gembridge import runtime
+
+    log_file = tmp_path / "logs" / "gembridge.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    log_file.write_bytes(b"x" * (runtime.LOG_MAX_BYTES + 128))
+
+    orig_unlink = Path.unlink
+
+    def _busy_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self == log_file:
+            raise PermissionError(32, "The process cannot access the file because it is being used")
+        orig_unlink(self, *args, **kwargs)
+
+    spawned: list[list[str]] = []
+
+    def _fake_popen(argv: list[str], **_kwargs: Any) -> Any:
+        spawned.append(list(argv))
+        return SimpleNamespace(pid=99999)
+
+    monkeypatch.setattr(Path, "unlink", _busy_unlink)
+    monkeypatch.setattr(runtime.subprocess, "Popen", _fake_popen)
+
+    proc = runtime.spawn_detached(["python", "-V"], log_path=log_file, cwd=tmp_path)
+    assert proc.pid == 99999
+    assert spawned == [["python", "-V"]]
+
+
+

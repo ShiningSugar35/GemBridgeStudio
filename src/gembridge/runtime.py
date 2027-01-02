@@ -195,7 +195,8 @@ def spawn_detached(
     """Start a background process with no console window, logging to a rotating-by-size file."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if log_path.is_file() and log_path.stat().st_size > LOG_MAX_BYTES:
-        log_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            log_path.unlink(missing_ok=True)
     env = clean_child_env()
     resolved_cwd = cwd if (cwd is not None and cwd.is_dir()) else paths.project_root()
     cwd_str = str(resolved_cwd) if resolved_cwd.is_dir() else None
@@ -206,7 +207,13 @@ def spawn_detached(
         )
     else:
         kwargs["start_new_session"] = True
-    with log_path.open("ab") as log:
+    target_log = log_path
+    try:
+        log_fh = target_log.open("ab")
+    except OSError:
+        target_log = log_path.with_name(f"{log_path.stem}.{int(time.time())}{log_path.suffix}")
+        log_fh = target_log.open("ab")
+    with log_fh as log:
         return subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
