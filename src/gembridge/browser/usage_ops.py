@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 USAGE_REFRESH_INTERVAL_S = 900.0
 SORRY_COOLDOWN_RECHECK_S = 1800.0
 USAGE_STALE_MAX_S = 7200.0
-USAGE_REFRESH_TIMEOUT_S = 35.0
+USAGE_REFRESH_TIMEOUT_S = 18.0
 
 
 def slot_is_sorry_cooldown_candidate(slot: WorkerSlotState) -> bool:
@@ -337,14 +337,24 @@ async def refresh_usage(
     previous = slot.usage
     started_tmp = False
     ensure_live = getattr(pool, "ensure_live_cdp", None)
+    cdp_alive = getattr(pool, "_cdp_alive", None)
     try:
-        if slot.cdp_client is None and not slot.hibernated and callable(ensure_live):
-            await ensure_live(slot)
+        if not slot.hibernated and callable(ensure_live):
+            is_alive = (
+                await cdp_alive(slot)
+                if (slot.cdp_client is not None and callable(cdp_alive))
+                else (slot.cdp_client is not None)
+            )
+            if not is_alive:
+                healed = await ensure_live(slot)
+                if healed is None:
+                    slot.tabs.clear()
+                    slot.hibernated = True
         if slot.cdp_client is None or slot.hibernated:
             if not wake_if_hibernated:
                 return previous or UsageSnapshot(error="account browser is hibernated")
             await pool.ensure_started(account_id, visible=False)
-            started_tmp = True
+            started_tmp = not bool(slot.tabs)
 
         async def _bounded_fetch() -> dict[str, Any] | UsageSnapshot:
             if timeout_s > 0:
@@ -360,7 +370,18 @@ async def refresh_usage(
         try:
             raw_or_snap = await _bounded_fetch()
         except Exception:
-            if not slot.hibernated and callable(ensure_live) and await ensure_live(slot) is not None:
+            healed_retry = (
+                await ensure_live(slot)
+                if (not slot.hibernated and callable(ensure_live))
+                else None
+            )
+            if healed_retry is not None:
+                raw_or_snap = await _bounded_fetch()
+            elif wake_if_hibernated:
+                slot.tabs.clear()
+                slot.hibernated = True
+                await pool.ensure_started(account_id, visible=False)
+                started_tmp = not bool(slot.tabs)
                 raw_or_snap = await _bounded_fetch()
             else:
                 raise

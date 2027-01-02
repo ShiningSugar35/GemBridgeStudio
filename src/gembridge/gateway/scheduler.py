@@ -269,7 +269,7 @@ class BackgroundMissionScheduler:
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(
                                 refresh_usage(self.worker_pool, aid, wake_if_hibernated=True),
-                                timeout=40.0,
+                                timeout=55.0,
                             )
                         if not slot.needs_human:
                             self._last_sorry_recheck_by_account.pop(aid, None)
@@ -294,7 +294,7 @@ class BackgroundMissionScheduler:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(
                         refresh_usage(self.worker_pool, aid, wake_if_hibernated=True),
-                        timeout=40.0,
+                        timeout=55.0,
                     )
             elif due_by_age and cooldown_ok and (must_wake or not slot.hibernated):
                 with contextlib.suppress(Exception):
@@ -304,7 +304,7 @@ class BackgroundMissionScheduler:
                             aid,
                             wake_if_hibernated=must_wake,
                         ),
-                        timeout=40.0,
+                        timeout=55.0,
                     )
 
     async def _sweep_expired_task_chats(

@@ -589,9 +589,17 @@ class MultiAccountWorkerPool:
         if getattr(client, "closed", False) or getattr(client, "is_closed", False):
             return False
         ws = getattr(client, "_ws", None)
-        if ws is not None and bool(getattr(ws, "closed", False)):
+        if ws is not None:
+            if bool(getattr(ws, "closed", False)) or getattr(ws, "close_code", None) is not None:
+                return False
+            ws_state = getattr(ws, "state", None)
+            if str(getattr(ws_state, "name", "")).upper() in ("CLOSING", "CLOSED"):
+                return False
+        elif type(client) is CDPClient and getattr(client, "_handler", None) is None:
             return False
         if not hasattr(client, "send"):
+            return True
+        if ws is None:
             return True
         try:
             await asyncio.wait_for(client.send("Browser.getVersion"), timeout=2.0)
