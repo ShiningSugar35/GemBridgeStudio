@@ -1584,6 +1584,9 @@ def attach_ui(
             updated = await pool.switch_account_visibility(account_id, visible=body.visible)
         except (RuntimeError, TimeoutError, OSError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if not body.visible:
+            with contextlib.suppress(Exception):
+                await refresh_usage(pool, account_id, wake_if_hibernated=False)
         _sync_account_cfg(updated.config)
         _persist_account_states()
         wkey = hub.auth.ensure_worker_key(account_id)

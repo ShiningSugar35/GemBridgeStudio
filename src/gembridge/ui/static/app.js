@@ -440,6 +440,7 @@ function accountsRenderSignature(list) {
       a.account_id,
       a.label,
       a.email,
+      !!a.visible,
       !!a.paused,
       !!a.needs_human,
       a.needs_human_reason || "",
@@ -552,7 +553,9 @@ function renderAccounts(list, opts = {}) {
           <button type="button" class="btn primary small" data-acct-apply="${escapeHtml(a.account_id)}" ${customHidden}>应用</button>
         </div>
         <div class="form-row">
-          <button class="btn secondary small" data-open="${escapeHtml(a.account_id)}">进入该gemini主页</button>
+          ${a.visible
+            ? `<button class="btn primary small" data-reclaim="${escapeHtml(a.account_id)}">收回后台</button>`
+            : `<button class="btn secondary small" data-open="${escapeHtml(a.account_id)}">进入该gemini主页</button>`}
           <button class="btn secondary small" data-connect="${escapeHtml(a.account_id)}" title="打开该账号的 Gemini 连接器页并自动填入 MCP 地址">连接器授权</button>
           <button class="btn secondary small" data-pause="${escapeHtml(a.account_id)}" data-paused="${paused ? "1" : "0"}">${paused ? "恢复使用" : "暂停使用"}</button>
         </div>
@@ -631,8 +634,26 @@ function renderAccounts(list, opts = {}) {
     btn.addEventListener("click", async () => {
       try {
         const res = await api(`/api/accounts/${encodeURIComponent(btn.dataset.open)}/open-gemini`, { method: "POST" });
-        if (!res.opened) toast("请先登录该账号");
+        if (res.opened === "managed_profile") {
+          toast("已弹出该账号受管浏览器窗口，处理完成后请点击『收回后台』");
+        } else if (!res.opened) {
+          toast("请先登录该账号");
+        }
         loadAccounts();
+      } catch (err) { toast(err.message); }
+    });
+  });
+
+  document.querySelectorAll("[data-reclaim]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/accounts/${encodeURIComponent(btn.dataset.reclaim)}/visibility`, {
+          method: "POST",
+          body: JSON.stringify({ visible: false }),
+        });
+        toast("已收回后台隔离桌面并刷新账号状态");
+        loadAccounts();
+        renderOverview(await api("/api/overview"));
       } catch (err) { toast(err.message); }
     });
   });
