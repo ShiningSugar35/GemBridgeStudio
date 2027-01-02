@@ -316,3 +316,91 @@ async def test_passive_30min_sorry_cooldown_recheck_auto_recovers_only_temporary
 
     await be.close()
 
+
+async def test_refresh_usage_auto_heals_closed_ws_and_crashed_browser_for_reserve_accounts(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from gembridge.browser.usage import UsageSnapshot
+    from gembridge.browser.usage_ops import refresh_usage, slot_is_usable
+
+    class _FreshCDP(CDPClient):
+        def __init__(self) -> None:
+            super().__init__("ws://127.0.0.1:9320/ws")
+
+        async def ensure_page_session(
+            self, target_id: str | None = None, *, require_app_page: bool = False
+        ) -> str | None:
+            _ = (target_id, require_app_page)
+            return "sid-fresh"
+
+        async def wait_for_page_ready(
+            self, *, session_id: str | None = None, timeout_s: float = 8.0
+        ) -> bool:
+            _ = (session_id, timeout_s)
+            return True
+
+        async def check_needs_human_auth(self, *, session_id: str | None = None) -> bool:
+            _ = session_id
+            return False
+
+        async def detect_signed_in_email(self, *, session_id: str | None = None) -> str | None:
+            _ = session_id
+            return "a1@example.com"
+
+        async def fetch_usage_limits(self, *, session_id: str | None = None) -> dict[str, Any]:
+            _ = session_id
+            return {
+                "ok": True,
+                "text": "Current usage\n1% used Resets at 12:28 PM\nWeekly limit\n20% used Resets Jan 6",
+            }
+
+        async def install_visibility_lock(self, *, session_id: str | None = None) -> None:
+            _ = session_id
+
+        async def send(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = (args, kwargs)
+            return {}
+
+        async def graceful_close(self) -> None:
+            return None
+
+    factory_calls = [0]
+
+    async def _factory(_slot: Any) -> CDPClient:
+        factory_calls[0] += 1
+        if factory_calls[0] == 1:
+            # First ensure_live_cdp fails because old Chrome process on 9320 exited!
+            raise ConnectionRefusedError("port 9320 closed")
+        return _FreshCDP()
+
+    pool = MultiAccountWorkerPool(cdp_factory=_factory, storage_root=tmp_path / "browsers")
+    s1 = pool.register_account(
+        AccountSlotConfig(
+            account_id="account-1",
+            email="a1@example.com",
+            current_reserve_percent=10,
+            weekly_reserve_percent=5,
+            profile_dir=str(tmp_path / "p1"),
+        )
+    )
+    # Simulate dead websockets v14+ connection (close_code=1000, state.name='CLOSED') while hibernated=False
+    dead_client = CDPClient("ws://127.0.0.1:9320/ws")
+    dead_client._ws = SimpleNamespace(close_code=1000, state=SimpleNamespace(name="CLOSED"))  # type: ignore[assignment]
+    s1.cdp_client = dead_client
+    s1.hibernated = False
+    s1.usage = UsageSnapshot(
+        current_usage="52% used",
+        weekly_limit="88% used",
+        fetched_at=1.0,  # >2 hours stale -> quota_blocked=True!
+        ok=True,
+    )
+    assert slot_is_usable(s1) is False
+
+    snap = await refresh_usage(pool, "account-1", wake_if_hibernated=True)
+    assert snap.ok is True
+    assert "1% used" in (snap.current_usage or "")
+    assert slot_is_usable(s1) is True
+
+
